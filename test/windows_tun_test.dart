@@ -341,7 +341,7 @@ HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion
       expect(TunBackend.hev.fileName, 'hev-socks5-tunnel.exe');
     });
 
-    test('a chain hop prefers hev — the only bridge with mapdns', () {
+    test('a chain hop prefers hev — the C bridge with no Go/AVX2 floor', () {
       for (final build in [9600, 22631]) {
         final plan = TunPlan.order(
           build: WindowsBuild(build),
@@ -409,6 +409,77 @@ HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion
       // The constants are the Android ones (NimbusVpnService.kt).
       expect(HevConfig.mapDnsAddress, '198.18.0.2');
       expect(HevConfig.mapDnsNetwork, '240.0.0.0');
+    });
+  });
+
+  group('WinTUN adapter cleanup', () {
+    test('matches our own adapter names, numbered or not', () {
+      expect(WinTunCleanup.isVoidrauName('Voidrau'), isTrue);
+      expect(WinTunCleanup.isVoidrauName('Voidrau 2'), isTrue);
+      expect(WinTunCleanup.isVoidrauName('Voidrau 41'), isTrue);
+      expect(WinTunCleanup.isVoidrauName('voidrau 6'), isTrue);
+      expect(WinTunCleanup.isVoidrauName('Nimbus'), isTrue);
+      expect(WinTunCleanup.isVoidrauName('VoidrauVPN 3'), isTrue);
+    });
+
+    test('never matches another program\u2019s adapter', () {
+      expect(WinTunCleanup.isVoidrauName('Ethernet'), isFalse);
+      expect(WinTunCleanup.isVoidrauName('VoidrauX'), isFalse);
+      expect(WinTunCleanup.isVoidrauName('Voidrau 2x'), isFalse);
+      expect(WinTunCleanup.isVoidrauName('My Voidrau'), isFalse);
+      expect(WinTunCleanup.isVoidrauName(''), isFalse);
+      expect(WinTunCleanup.isVoidrauName('WireGuard'), isFalse);
+    });
+
+    test('staleAdapters picks out our adapters, keeping the live one', () {
+      final rows = Netsh.parseInterfaces(_netshInterfaces);
+      final stale = WinTunCleanup.staleAdapters(rows);
+      expect(stale.map((a) => a.index), [23]);
+      expect(
+        WinTunCleanup.staleAdapters(rows, keepIndex: 23),
+        isEmpty,
+      );
+      final mixed = [
+        const NetInterface(index: 12, name: 'Ethernet', state: 'connected'),
+        const NetInterface(index: 31, name: 'Voidrau', state: 'connected'),
+        const NetInterface(index: 23, name: 'Voidrau 2', state: 'connected'),
+      ];
+      expect(
+        WinTunCleanup.staleAdapters(mixed).map((a) => a.index),
+        [31, 23],
+      );
+    });
+
+    test('Get-NetAdapter output parses into instance ids', () {
+      const output = '''
+Voidrau|ROOT\\NET\\0000
+Voidrau 2|ROOT\\NET\\0001
+Realtek PCIe GbE Family Controller|PCI\\VEN_10EC&DEV_8168
+''';
+      final devices = WinTunCleanup.parsePnpDevices(output);
+      expect(devices.length, 3);
+      expect(devices[0].instanceId, r'ROOT\NET\0000');
+      expect(devices[0].name, 'Voidrau');
+      expect(devices[1].name, 'Voidrau 2');
+      // Only our own adapters are swept — the Realtek card is untouched.
+      final ours =
+          devices.where((d) => WinTunCleanup.isVoidrauName(d.name)).toList();
+      expect(ours.length, 2);
+    });
+
+    test('pnputil remove-device takes the instance id', () {
+      expect(
+        WinTunCleanup.removeDeviceArgs(r'ROOT\NET\0001'),
+        ['/remove-device', r'ROOT\NET\0001'],
+      );
+    });
+
+    test('the list script asks PowerShell for our adapters only', () {
+      final script = WinTunCleanup.pnpListScript();
+      expect(script, contains('Get-NetAdapter'));
+      expect(script, contains('PnPDeviceID'));
+      expect(script, contains('Voidrau'));
+      expect(script, isNot(contains('Remove-PnpDevice')));
     });
   });
 

@@ -102,6 +102,105 @@ class SocksProbe {
     throw SocketException('device VPN data-plane proof failed: $lastError');
   }
 
+  // -- DNS answers ---------------------------------------------------------
+  //
+  // Field case 2026-12-08: the tunnel was up and the gate said "verified",
+  // yet no site opened — the adapter DNS was HEV mapdns (198.18.0.2) and
+  // it answers with fake IPs in 240.0.0.0/4, which the Windows resolver
+  // will not use at all: `nslookup` showed google.com → 240.0.0.19 (it
+  // bypasses the DNS cache) while `ping google.com` failed with
+  // "could not find host". A DNS answer is only usable when it names a
+  // real, routable address. These validators are pure so the gate's DNS
+  // check is unit-testable without a network.
+
+  /// True when [ip] is in the reserved 240.0.0.0/4 range — the fake-IP
+  /// network mapdns answers with. Such an address is never routed on the
+  /// public internet.
+  static bool isFakeIpAddress(String ip) {
+    final parts = ip.split('.');
+    if (parts.length != 4) return false;
+    final octets = [for (final p in parts) int.tryParse(p)];
+    if (octets.any((o) => o == null || o < 0 || o > 255)) return false;
+    return octets.first! >= 240;
+  }
+
+  /// True when a DNS answer names an address an app can actually use: a
+  /// public IPv4, or a global IPv6. Private, loopback, link-local,
+  /// benchmarking (198.18.0.0/15 — the tunnel's own range) and fake-IP
+  /// answers are all unusable, however confidently the resolver returned
+  /// them.
+  static bool isUsableAddress(String ip) {
+    final v4 =
+        RegExp(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$').firstMatch(ip);
+    if (v4 != null) {
+      final o = [1, 2, 3, 4].map((i) => int.parse(v4.group(i)!)).toList();
+      if (o.any((n) => n > 255)) return false;
+      final a = o[0], b = o[1];
+      if (a == 0 || a == 127 || a >= 240) return false;
+      if (a == 10) return false;
+      if (a == 172 && b >= 16 && b <= 31) return false;
+      if (a == 192 && b == 168) return false;
+      if (a == 169 && b == 254) return false;
+      if (a == 198 && b == 18) return false; // 198.18.0.0/15 benchmarking
+      return true;
+    }
+    // IPv6: global unicast only — no loopback, link-local, unique-local
+    // or multicast. The shape check keeps garbage out; the prefix checks
+    // keep non-global answers out.
+    final lower = ip.toLowerCase();
+    if (!lower.contains(':')) return false;
+    if (!RegExp(r'^[0-9a-f:%.\[\]]+$').hasMatch(lower)) return false;
+    if (lower == '::1') return false;
+    if (lower.startsWith('fe8') ||
+        lower.startsWith('fe9') ||
+        lower.startsWith('fea') ||
+        lower.startsWith('feb')) {
+      return false; // fe80::/10 link-local
+    }
+    if (lower.startsWith('fc') || lower.startsWith('fd')) {
+      return false; // fc00::/7 unique-local
+    }
+    if (lower.startsWith('ff')) return false; // ff00::/8 multicast
+    return true;
+  }
+
+  /// True when at least one answer in [ips] is usable (see
+  /// [isUsableAddress]).
+  static bool hasUsableAnswer(Iterable<String> ips) =>
+      ips.any(isUsableAddress);
+
+  /// Resolves a real hostname through the **device** path — Dart's
+  /// [InternetAddress.lookup] uses the system resolver, exactly the path
+  /// that was broken in the field case — and requires a usable, non-fake
+  /// answer. Returns the first usable address together with the host that
+  /// answered it, or null with a detail string when nothing usable came
+  /// back. Never throws: a DNS failure is a measurement to report, not an
+  /// exception to propagate.
+  static Future<({String? ip, String host, String detail})> proveDns({
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    const hosts = ['www.cloudflare.com', 'detectportal.firefox.com'];
+    Object? lastError;
+    for (final host in hosts) {
+      try {
+        final addrs = await InternetAddress.lookup(host).timeout(timeout);
+        final strings = addrs.map((a) => a.address).toList();
+        final usable = strings.firstWhere(
+          isUsableAddress,
+          orElse: () => '',
+        );
+        if (usable.isNotEmpty) {
+          return (ip: usable, host: host, detail: '$host → $usable');
+        }
+        lastError =
+            '$host answered with unusable address(es): ${strings.join(', ')}';
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    return (ip: null, host: '', detail: '$lastError');
+  }
+
   /// Ordered egress-probe URLs for the device path. HTTPS IP literals
   /// first: they need no DNS at all, and Cloudflare's edge certificate
   /// carries the IP SANs (verified: `subjectAltName: host "1.1.1.1"
