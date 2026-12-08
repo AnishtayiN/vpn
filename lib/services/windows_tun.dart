@@ -323,8 +323,12 @@ class TunPlan {
   /// the user ends up staring at "adapter never appeared".
   ///
   /// [preferMapDns] (a Psiphon/Tor chain hop is in the path) puts hev
-  /// first regardless: it is the only bridge with mapdns, and without
-  /// mapdns DNS-over-UDP cannot ride the TCP-only hop (see [HevConfig]).
+  /// first regardless: it is the C bridge, with no Go runtime and no
+  /// AVX2 floor, so it starts on every machine the chain hop can run on
+  /// (the old reason was mapdns — see [HevConfig] — but Windows no
+  /// longer enables mapdns: its fake-IP answers break the Windows
+  /// resolver, field case 2026-12-08; the engine now uses real DNS on
+  /// the adapter instead).
   static List<TunBackend> order({
     required WindowsBuild build,
     required Iterable<TunBackend> available,
@@ -397,6 +401,12 @@ class HevConfig {
   /// hev-socks5-tunnel 2.17.1 (the pinned build). The caller must also
   /// point the adapter DNS at [mapDnsAddress] and route [mapDnsNetwork]/4
   /// into the TUN, or the fake IPs never reach the bridge.
+  ///
+  /// Windows no longer enables this (field case 2026-12-08): the fake-IP
+  /// answers break the Windows resolver, so the tunnel reported
+  /// "verified" while no site opened. The engine uses real DNS on the
+  /// adapter instead and proves it with a DNS check; the builder keeps
+  /// the option for Android.
   static String yaml({
     required String adapterName,
     required int mtu,
@@ -527,4 +537,88 @@ class ProcessSweep {
         'ForEach-Object { Write-Output "sweep-kill \$(\$_.Id) \$(\$_.Path)"; '
         'Stop-Process -Id \$_.Id -Force -ErrorAction SilentlyContinue }';
   }
+}
+
+/// Orphaned WinTUN adapters: every connect whose bridge is hard-killed
+/// (or crashes) leaves the adapter registered, so the next bridge is
+/// handed "Voidrau 2", then "Voidrau 3" — the field case reached
+/// "Voidrau 6" while Diagnostics showed interface #41, and the stale
+/// "Voidrau 4" stayed in the tray as "No Internet access". Disabling an
+/// adapter does not free its name, so the sweep *removes* the device
+/// (`pnputil /remove-device`, Windows 10 2004+) and only falls back to
+/// disabling it where removal is unavailable. Only our own adapter
+/// names are ever matched — never another program's adapter.
+class WinTunCleanup {
+  /// Adapter names VoidrauVPN itself creates: the current base plus the
+  /// legacy bases `recover()` already knows about.
+  static const List<String> bases = ['Voidrau', 'Nimbus', 'VoidrauVPN'];
+
+  /// True when [name] is one of our adapters: the base name, or the base
+  /// with the " N" suffix Windows appends when the name is still taken.
+  /// Anything else — including names that merely contain a base — is not
+  /// ours and must never be touched.
+  static bool isVoidrauName(String name, {List<String>? bases}) {
+    final list = bases ?? WinTunCleanup.bases;
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return false;
+    for (final base in list) {
+      if (trimmed.toLowerCase() == base.toLowerCase()) return true;
+      final numbered = RegExp(
+          '^${RegExp.escape(base)}\\s+\\d+\$', caseSensitive: false);
+      if (numbered.hasMatch(trimmed)) return true;
+    }
+    return false;
+  }
+
+  /// Our adapters in [interfaces], except the one at [keepIndex] (the
+  /// live tunnel's own adapter, when there is one).
+  static List<NetInterface> staleAdapters(
+    List<NetInterface> interfaces, {
+    List<String>? bases,
+    int? keepIndex,
+  }) {
+    return [
+      for (final i in interfaces)
+        if (isVoidrauName(i.name, bases: bases) && i.index != keepIndex) i,
+    ];
+  }
+
+  /// PowerShell that lists our adapters as `Name|PnPDeviceID` lines.
+  /// `Get-NetAdapter` exists since Windows 8; the match is anchored so a
+  /// "VoidrauX" or "My Voidrau" never matches. Removal itself goes through
+  /// pnputil (see [removeDeviceArgs]); this script only *lists*.
+  static String pnpListScript({List<String>? bases}) {
+    final list = bases ?? WinTunCleanup.bases;
+    final clauses = list
+        .map((b) => "\$_.Name -match '^${RegExp.escape(b)}( \\d+)?\$'")
+        .join(' -or ');
+    return 'Get-NetAdapter -ErrorAction SilentlyContinue | '
+        'Where-Object { $clauses } | '
+        'ForEach-Object { Write-Output "\$(\$_.Name)|\$(\$_.PnPDeviceID)" }';
+  }
+
+  /// One `Name|PnPDeviceID` line from [pnpListScript], or null when the
+  /// line is not one.
+  static ({String name, String instanceId})? parsePnpLine(String line) {
+    final parts = line.trim().split('|');
+    if (parts.length != 2) return null;
+    final name = parts[0].trim();
+    final id = parts[1].trim();
+    if (name.isEmpty || id.isEmpty) return null;
+    return (name: name, instanceId: id);
+  }
+
+  /// All `Name|PnPDeviceID` lines in PowerShell output.
+  static List<({String name, String instanceId})> parsePnpDevices(
+      String text) {
+    return [
+      for (final line in text.split(RegExp(r'\r?\n'))) parsePnpLine(line),
+    ].whereType<({String name, String instanceId})>().toList();
+  }
+
+  /// `pnputil` arguments that remove the device with [instanceId].
+  /// Needs Windows 10 2004+; anything older (or any failure) falls back
+  /// to disabling the adapter, the previous behaviour.
+  static List<String> removeDeviceArgs(String instanceId) =>
+      ['/remove-device', instanceId];
 }

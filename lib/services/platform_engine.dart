@@ -282,15 +282,6 @@ class WindowsEngine {
   /// engage the kill switch against a user disconnect.
   bool _stopping = false;
 
-  /// HEV mapdns is active for this session (hev bridge + chain hop):
-  /// adapter DNS is the mapdns listener and the fake-IP network is
-  /// routed into the TUN. See [HevConfig].
-  bool _mapDnsActive = false;
-
-  /// We installed the mapdns fake-IP route (`240.0.0.0/4`) this session
-  /// and owe its removal on teardown.
-  bool _fakeIpRoute = false;
-
   /// Extra upstream IPs to bypass before the default route goes in —
   /// the Xray path's worker/WARP endpoints, whose dials must not enter
   /// the TUN they feed. Empty on the Aether path.
@@ -680,6 +671,10 @@ class WindowsEngine {
       );
       return;
     }
+    // A negative DNS entry cached *before* the tunnel came up ("could
+    // not find host" from the broken mapdns era) would keep failing
+    // lookups even with working DNS — clear it now that the TUN is up.
+    await _flushDns();
     // Full device tunnel: every app rides the TUN adapter directly, so the
     // system proxy goes back to off — no proxy to set, everything through
     // the VPN device.
@@ -772,6 +767,25 @@ class WindowsEngine {
             // probe never reaches this branch (res.ip is non-null).
             egressState = decision.egressState;
         }
+      }
+    }
+    // DNS check: the egress gate proves *routing* with IP literals that
+    // need no DNS at all — so a tunnel whose DNS is dead still passed it
+    // ("verified" while no site opened, field case 2026-12-08). Resolve
+    // a real hostname through the system resolver — the exact path that
+    // was broken — and require a usable, non-fake answer. A DNS-dead
+    // tunnel is reported unverified, never "verified/connected". Like
+    // the gate, a measurement failure keeps the tunnel up; only a proven
+    // leak tears it down. Skipped when the gate is off (no verification
+    // at all, per remote config).
+    if (tunFail == null && gateCfg.mode != GateMode.off) {
+      final dns = await SocksProbe.proveDns();
+      if (dns.ip != null) {
+        _logLine('DNS through the tunnel: ${dns.detail}');
+      } else {
+        _logLine('DNS check FAILED through the tunnel: ${dns.detail} — '
+            'tunnel kept up, egress UNVERIFIED');
+        egressState = 'unverified: DNS resolution failed (${dns.detail})';
       }
     }
     if (tunFail != null) {
@@ -883,7 +897,6 @@ class WindowsEngine {
     // keepBlock: the proxy stays pointed at the dead listener on purpose —
     // WinINET apps fail closed while the watchdog re-dials, exactly like
     // Android's TUN staying up across core restarts.
-    _mapDnsActive = false;
     tunBackend = '';
     tunAdapter = '';
     tunIndex = -1;
@@ -1009,6 +1022,79 @@ class WindowsEngine {
     _logLine('WinTUN adapter "$name" is still registered after the bridge exited');
   }
 
+  /// Removes orphaned WinTUN adapters left by hard-killed runs (crash,
+  /// force-close, older builds) so the next bridge reuses the clean name
+  /// "Voidrau" instead of landing on "Voidrau 2" — and so a stale
+  /// adapter stops showing up in the tray as "No Internet access".
+  /// Only our own adapter names are ever matched (see [WinTunCleanup]).
+  /// Never throws: a sweep failure is logged and the connect continues
+  /// with whatever adapter Windows hands the bridge.
+  Future<void> _sweepStaleAdapters() async {
+    final stale = WinTunCleanup.staleAdapters(
+      await _interfaces(),
+      bases: [adapterBase, ...legacyAdapterBases],
+      keepIndex: tunIndex >= 0 ? tunIndex : null,
+    );
+    if (stale.isEmpty) return;
+    _logLine('removing ${stale.length} stale WinTUN adapter(s): '
+        '${stale.map((a) => '${a.name} (#${a.index})').join(', ')}');
+    // Resolve instance IDs first: `pnputil /remove-device` needs them,
+    // and a name alone cannot address a device. Get-NetAdapter exists
+    // since Windows 8; on a machine where it fails, fall back to
+    // disabling by index (the previous behaviour).
+    final Map<String, String> ids = {};
+    try {
+      final r = await Process.run(
+        'powershell',
+        ['-NoProfile', '-Command', WinTunCleanup.pnpListScript()],
+      );
+      if (r.exitCode == 0) {
+        for (final d in WinTunCleanup.parsePnpDevices('${r.stdout}')) {
+          ids[d.name.toLowerCase()] = d.instanceId;
+        }
+      }
+    } catch (_) {}
+    for (final a in stale) {
+      final id = ids[a.name.toLowerCase()];
+      if (id != null) {
+        final removed = await Process.run('pnputil',
+            WinTunCleanup.removeDeviceArgs(id));
+        if (removed.exitCode == 0) {
+          _logLine('removed stale adapter ${a.name} (#${a.index})');
+          continue;
+        }
+        _logLine('pnputil /remove-device ${a.name} failed '
+            '(${removed.exitCode}) — disabling instead');
+      }
+      await Process.run('netsh',
+          ['interface', 'set', 'interface', '${a.index}', 'admin=disable']);
+    }
+    // Wait for the names to actually disappear (up to ~10 s) before the
+    // bridge starts — a removal that has not landed yet still hands the
+    // bridge a numbered name. The old 2.4 s wait was not enough for a
+    // device removal to settle.
+    final deadline = DateTime.now().add(const Duration(seconds: 10));
+    while (DateTime.now().isBefore(deadline)) {
+      final remaining = WinTunCleanup.staleAdapters(
+        await _interfaces(),
+        bases: [adapterBase, ...legacyAdapterBases],
+        keepIndex: tunIndex >= 0 ? tunIndex : null,
+      );
+      if (remaining.isEmpty) return;
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    }
+    _logLine('stale WinTUN adapter(s) still registered after the sweep');
+  }
+
+  /// Clears the DNS cache so a negative entry cached *before* the tunnel
+  /// came up ("could not find host" from the broken mapdns era) cannot
+  /// keep failing lookups after the fix. Best effort, never throws.
+  Future<void> _flushDns() async {
+    try {
+      await Process.run('ipconfig', ['/flushdns']);
+    } catch (_) {}
+  }
+
   Future<List<NetInterface>> _interfaces() async {
     try {
       final r = await Process.run(
@@ -1021,19 +1107,11 @@ class WindowsEngine {
 
   Future<void> recover() async {
     await stop();
-    await Process.run('ipconfig', ['/flushdns']);
-    // A run that was hard-killed can leave the adapter registered. Only then
-    // do we take it down — by index, because the name may be "Voidrau 2".
-    final live = await _interfaces();
-    final stale = Netsh.findAdapter(live, adapterBase) ??
-        legacyAdapterBases
-            .map((legacy) => Netsh.findAdapter(live, legacy))
-            .firstWhere((a) => a != null, orElse: () => null);
-    if (stale != null) {
-      _logLine('removing leftover adapter ${stale.name} (#${stale.index})');
-      await Process.run('netsh',
-          ['interface', 'set', 'interface', '${stale.index}', 'admin=disable']);
-    }
+    await _flushDns();
+    // A run that was hard-killed can leave the adapter registered. The
+    // sweep removes it (disabling alone does not free the name, which is
+    // why "Voidrau 2/4/6" accumulated).
+    await _sweepStaleAdapters();
   }
 
   bool _coreExited = false;
@@ -1151,7 +1229,11 @@ class WindowsEngine {
     tunIndex = -1;
     tunError = '';
     egressState = '—';
-    _mapDnsActive = false;
+    // Orphaned adapters from hard-killed runs (field case: "Voidrau 6"
+    // while Diagnostics showed #41) must go *before* any bridge starts,
+    // so the bridge that starts next reuses the clean name "Voidrau"
+    // instead of landing on "Voidrau 7".
+    await _sweepStaleAdapters();
 
     // The installed layout keeps every bridge next to `voidrauvpn.exe`; a
     // development run keeps them in `third_party/windows`.
@@ -1259,7 +1341,14 @@ class WindowsEngine {
           mtu: settings.deviceMtu,
           socksPort: _devicePort,
           ipv6: settings.ipv6Tunnel,
-          mapDns: CoreLaunch.isChainHop(settings),
+          // Never mapdns on Windows: its fake-IP answers (240.0.0.0/4)
+          // break the Windows resolver — field case 2026-12-08, the
+          // tunnel reported "verified" while no site opened. The adapter
+          // gets real DNS (1.1.1.1 / 1.0.0.1) in [_configureAdapter]
+          // instead, in chain mode too. The builder still *can* emit a
+          // mapdns block (Android uses it); Windows just never asks for
+          // one any more.
+          mapDns: false,
           logLevel: settings.logLevel,
           fast: settings.perfToken == 'high',
         ));
@@ -1338,17 +1427,13 @@ class WindowsEngine {
     tunAdapter = adapter.name;
     tunIndex = adapter.index;
 
-    // Hop-DNS: only hev can carry DNS through a TCP-only chain hop
-    // (mapdns). The adapter DNS and the fake-IP route below key off
-    // this flag; with tun2socks the limit is stated in the log instead
-    // of silently shipping dead DNS.
-    _mapDnsActive =
-        backend == TunBackend.hev && CoreLaunch.isChainHop(settings);
-    if (_mapDnsActive) {
-      _logLine('DNS via HEV mapdns (TCP-only hop in path)');
-    } else if (CoreLaunch.isChainHop(settings)) {
-      _logLine('${backend.label} has no mapdns — DNS over UDP cannot '
-          'ride the TCP-only hop; the hev bridge is preferred in chain mode');
+    // Chain hops used to get their DNS from HEV mapdns; that is gone
+    // (see the `mapDns: false` above) — DNS now rides the adapter's real
+    // resolvers in every mode, and the DNS check in [_capture] proves it
+    // instead of the tunnel silently shipping dead DNS.
+    if (CoreLaunch.isChainHop(settings)) {
+      _logLine('chain hop in path — DNS via the adapter\'s real resolvers '
+          '(mapdns disabled: its fake IPs break the Windows resolver)');
     }
 
     final cfg = await _configureAdapter(settings);
@@ -1366,20 +1451,6 @@ class WindowsEngine {
     if (route != null) {
       return _TunAttempt.fail('default route install failed: $route',
           fatal: true);
-    }
-    if (_mapDnsActive) {
-      // Fake-IP destinations must reach the bridge: 240.0.0.0/4 via the
-      // TUN adapter (mirrors Android's addRoute(MAPDNS_NETWORK, 4)).
-      final fake = await Process.run('route', [
-        'add', HevConfig.mapDnsNetwork, 'mask', HevConfig.mapDnsNetmask,
-        tunIp, 'if', '$tunIndex',
-      ]);
-      if (fake.exitCode == 0) {
-        _fakeIpRoute = true;
-      } else {
-        _logLine('mapdns fake-IP route failed: ${_out(fake)} — '
-            'fake-IP destinations will not reach the bridge');
-      }
     }
     await _bypassLanRoutes();
     await _bypassDirectRoutes(settings);
@@ -1421,23 +1492,25 @@ class WindowsEngine {
     ]);
     if (mtu.exitCode != 0) _logLine('netsh set mtu: ${_out(mtu)}');
 
-    // With mapdns active the adapter's only resolver is the bridge's
-    // fake-IP listener — a real secondary resolver would answer with
-    // real IPs and bypass the domain-name CONNECTs mapdns exists for.
+    // The adapter's resolvers are always real ones (1.1.1.1 / 1.0.0.1).
+    // HEV mapdns used to be the adapter DNS in chain mode, but its
+    // fake-IP answers (240.0.0.0/4) break the Windows resolver — field
+    // case 2026-12-08: the tunnel reported "verified" while `ping
+    // google.com` failed with "could not find host". A manual
+    // 1.1.1.1 + flushdns fixed it, so the app now applies that itself
+    // on every connect and the fix survives reconnects.
     final dns = await _netsh([
       'interface', 'ipv4', 'set', 'dns', 'name=@if@', 'static',
-      _mapDnsActive ? HevConfig.mapDnsAddress : '1.1.1.1',
+      '1.1.1.1',
     ]);
     if (dns.exitCode != 0) _logLine('netsh set dns: ${_out(dns)}');
-    if (!_mapDnsActive) {
-      final dns2 = await _netsh([
-        'interface', 'ipv4', 'add', 'dns',
-        'name=@if@',
-        '1.0.0.1',
-        'index=2',
-      ]);
-      if (dns2.exitCode != 0) _logLine('netsh add dns: ${_out(dns2)}');
-    }
+    final dns2 = await _netsh([
+      'interface', 'ipv4', 'add', 'dns',
+      'name=@if@',
+      '1.0.0.1',
+      'index=2',
+    ]);
+    if (dns2.exitCode != 0) _logLine('netsh add dns: ${_out(dns2)}');
 
     // DNS preference: Windows answers lookups on the adapter with the
     // lowest interface metric, and a WinTUN adapter's automatic metric
@@ -1445,9 +1518,9 @@ class WindowsEngine {
     // so the physical adapter's ISP DNS answers first, and a filtered
     // answer (WSANO_DATA, errno 11004) can break name resolution even
     // while the tunnel itself is fine. Pin the TUN adapter to metric 1
-    // so its DNS (1.1.1.1, or the mapdns listener 198.18.0.2) is
-    // preferred. Best effort only: a failed write is logged, never
-    // fatal — the egress probe no longer needs DNS at all.
+    // so its DNS (1.1.1.1 / 1.0.0.1) is preferred. Best effort only: a
+    // failed write is logged, never fatal — the egress probe no longer
+    // needs DNS at all.
     final metric = await _netsh([
       'interface', 'ipv4', 'set', 'interface',
       '@if@',
@@ -1740,12 +1813,6 @@ class WindowsEngine {
   /// without the matching bypass routes would send the core's own connection
   /// into the tunnel — a routing loop, not a VPN.
   Future<void> _removeRoutes({bool forgetUpstreams = false}) async {
-    if (_fakeIpRoute) {
-      _fakeIpRoute = false;
-      try {
-        await Process.run('route', ['delete', HevConfig.mapDnsNetwork]);
-      } catch (_) {}
-    }
     if (_ipv6RouteInstalled) {
       _ipv6RouteInstalled = false;
       if (tunIndex >= 0) {
