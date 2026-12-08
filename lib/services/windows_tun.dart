@@ -252,6 +252,82 @@ class Netsh {
     return false;
   }
 
+  /// True when the tunnel's default route is the one traffic actually
+  /// takes: a TUN default exists, and its metric is strictly lower than
+  /// every other default route's.
+  ///
+  /// Presence alone ([hasDefaultRoute]) is not enough — a default route
+  /// that loses the metric race leaves the machine direct while the
+  /// tunnel looks installed, and the egress probe then measures the raw
+  /// line and the gate reads a healthy tunnel as a leak. A tie is not a
+  /// win either: with equal metrics Windows may send traffic either way.
+  static bool tunDefaultWins(String routePrint, String tunIp) {
+    RouteLine? tun;
+    var bestPhysical = 1 << 30;
+    var physicalFound = false;
+    for (final row in parseRouteLines(routePrint)) {
+      if (row.destination != '0.0.0.0' || row.mask != '0.0.0.0') continue;
+      if (row.interfaceAddress == tunIp || row.gateway == tunIp) {
+        if (tun == null || row.metric < tun.metric) tun = row;
+      } else {
+        physicalFound = true;
+        if (row.metric < bestPhysical) bestPhysical = row.metric;
+      }
+    }
+    if (tun == null) return false;
+    return !physicalFound || tun.metric < bestPhysical;
+  }
+
+  /// The route a packet to [ip] would take: the longest-prefix match
+  /// among [rows], lowest metric on ties — the same choice Windows'
+  /// own lookup makes. Null when no row covers the address, or the
+  /// address is not a dotted IPv4.
+  static RouteLine? routeForDestination(List<RouteLine> rows, String ip) {
+    final target = _ipv4ToInt(ip.trim());
+    if (target == null) return null;
+    RouteLine? best;
+    var bestPrefix = -1;
+    var bestMetric = 1 << 30;
+    for (final row in rows) {
+      final dest = _ipv4ToInt(row.destination);
+      final mask = _ipv4ToInt(row.mask);
+      if (dest == null || mask == null) continue;
+      if ((target & mask) != dest) continue;
+      final prefix = _prefixLength(mask);
+      if (prefix > bestPrefix ||
+          (prefix == bestPrefix && row.metric < bestMetric)) {
+        best = row;
+        bestPrefix = prefix;
+        bestMetric = row.metric;
+      }
+    }
+    return best;
+  }
+
+  static int? _ipv4ToInt(String ip) {
+    final parts = ip.split('.');
+    if (parts.length != 4) return null;
+    var value = 0;
+    for (final p in parts) {
+      final n = int.tryParse(p);
+      if (n == null || n < 0 || n > 255) return null;
+      value = (value << 8) | n;
+    }
+    return value;
+  }
+
+  /// Number of leading 1 bits in a netmask (0.0.0.0 → 0,
+  /// 255.255.255.255 → 32). Masks from `route print` are contiguous.
+  static int _prefixLength(int mask) {
+    var n = 0;
+    var m = mask;
+    while ((m & 0x80000000) != 0) {
+      n++;
+      m = (m << 1) & 0xFFFFFFFF;
+    }
+    return n;
+  }
+
   /// The machine's real default gateway, read from `route print`.
   /// Ignores a tunnel gateway so a reconnect after a crash does not capture
   /// our own 198.18.x address as "the" upstream. On-link default routes carry
