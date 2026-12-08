@@ -201,6 +201,24 @@ class SocksProbe {
     return (ip: null, host: '', detail: '$lastError');
   }
 
+  /// The literal IPs the egress gate measures the device path with
+  /// (see [defaultEgressProbeUrls] and [_ipv6EgressProbeUrl]): the
+  /// gate's ruler. A bypass route for one of them sends the probe
+  /// itself out of the physical line, and the gate would read its own
+  /// measurement as a leak (field case 2026-12-08: the gate tore a
+  /// healthy tunnel down with "device traffic bypasses the tunnel").
+  /// So the engine never installs a bypass for these, and a reading
+  /// taken via one of them while bypassed is invalid, not a leak.
+  static const egressProbeTargetIps = <String>{
+    '1.1.1.1',
+    '1.0.0.1',
+    '2606:4700:4700::1111',
+  };
+
+  /// True when [ip] is one of the egress gate's measurement targets.
+  static bool isEgressProbeTargetIp(String ip) =>
+      egressProbeTargetIps.contains(ip.trim());
+
   /// Ordered egress-probe URLs for the device path. HTTPS IP literals
   /// first: they need no DNS at all, and Cloudflare's edge certificate
   /// carries the IP SANs (verified: `subjectAltName: host "1.1.1.1"
@@ -292,7 +310,8 @@ class SocksProbe {
         final perProbe = remaining < timeout ? remaining : timeout;
         final results =
             await Future.wait(group.map((url) => _probeUrl(url, perProbe)));
-        for (final r in results) {
+        for (var i = 0; i < group.length; i++) {
+          final r = results[i];
           log.add(r.log);
           if (r.ip != null) {
             return DeviceEgressResult(
@@ -300,6 +319,7 @@ class SocksProbe {
               country: r.country,
               pingMs: r.pingMs,
               attempts: log,
+              probeUrl: group[i],
             );
           }
         }
@@ -733,12 +753,20 @@ class DeviceEgressResult {
     this.country = '',
     this.pingMs,
     this.attempts = const [],
+    this.probeUrl,
   });
 
   final String? ip;
   final String country;
   final int? pingMs;
   final List<String> attempts;
+
+  /// The probe URL that produced [ip], or null when no probe answered.
+  /// The engine needs it: a reading taken via a target that is routed
+  /// out of the tunnel (a bypass route for the probe's own address)
+  /// proves nothing about the tunnel, so the target has to travel with
+  /// the measurement.
+  final String? probeUrl;
 }
 
 class EgressCheck {
@@ -841,6 +869,25 @@ class EgressGateDecision {
 /// the engine still owns the probing and the teardown itself, this only
 /// answers "given these measurements and this gate mode, what happens?".
 class EgressGate {
+  /// Second-opinion policy for a teardown verdict.
+  ///
+  /// A single leaky reading never tears the tunnel down on its own: the
+  /// probe may have raced the routes settling, or its target may have
+  /// been routed out of the tunnel by a bypass. The engine re-measures
+  /// after a short delay and this decides which reading governs: a leak
+  /// that reproduces on the second, independent measurement is a proven,
+  /// repeatable leak and the tunnel goes down; any other second reading
+  /// governs instead, so the tunnel stays up — verified, or unverified
+  /// when the second measurement could not prove anything either.
+  /// A first reading that is not a teardown needs no confirmation and
+  /// stands as decided.
+  static EgressGateDecision confirmLeak(
+    EgressGateDecision first,
+    EgressGateDecision confirmation,
+  ) {
+    if (first.outcome != EgressGateOutcome.teardownLeak) return first;
+    return confirmation;
+  }
   static EgressGateDecision decide({
     required GateMode mode,
     String? deviceIp,

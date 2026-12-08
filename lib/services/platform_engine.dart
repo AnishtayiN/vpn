@@ -656,11 +656,25 @@ class WindowsEngine {
     // Best effort — a filtered line may not answer a direct probe at
     // all, and the gate then requires an exact match with the tunnel
     // exit instead of the not-the-raw-line test.
+    //
+    // "Before any capture exists" has to be proven, not assumed: a
+    // previous session's TUN can linger past stop() (its adapter is
+    // only awaited ~2.4 s), and an address measured through it is the
+    // tunnel's exit, not the line's — the gate would then read a
+    // healthy tunnel as a leak (device == tunnel == "raw"). So sweep
+    // orphans first, and if a tunnel route is still in the table
+    // afterwards, do not trust a measurement taken now at all.
+    await _sweepStaleAdapters();
     String? rawIp;
-    try {
-      rawIp = (await SocksProbe.rawInfo()).ip;
-      _logLine('raw line address: $rawIp');
-    } catch (_) {}
+    if (Netsh.hasDefaultRoute(await _routeTable(), tunIp)) {
+      _logLine('raw line address not measured — a tunnel route is still '
+          'in the table; the gate will require an exact tunnel match');
+    } else {
+      try {
+        rawIp = (await SocksProbe.rawInfo()).ip;
+        _logLine('raw line address: $rawIp');
+      } catch (_) {}
+    }
 
     final ok = await _startTun(exeDir, settings);
     if (!ok) {
@@ -716,37 +730,33 @@ class WindowsEngine {
       _logLine('egress gate off (remote config) — capture unverified');
       egressState = 'unverified: gate off (remote config)';
     } else {
-      final res = await SocksProbe.deviceExitDetailed(
-        probeUrls: gateCfg.probes.isEmpty ? null : gateCfg.probes,
-      );
-      for (final a in res.attempts) {
-        _logLine('egress probe: $a');
-      }
-      if (res.ip == null || res.ip!.isEmpty) {
-        // Nothing could be measured: keep the tunnel, say so loudly.
-        _logLine('device egress probe failed: no probe could run — '
-            'tunnel kept up, egress UNVERIFIED');
-        egressState = 'unverified: all egress probes failed';
+      // Precondition: the tunnel's default route must actually win the
+      // metric race. A default route that is present but loses (or that
+      // another program removed after install) makes the probe go direct
+      // no matter how healthy the tunnel is — that is a capture failure,
+      // not a leak, and it gets its own honest reason instead of the
+      // leak banner.
+      final table = await _routeTable();
+      if (!Netsh.tunDefaultWins(table, tunIp)) {
+        _logLine('egress gate: the tunnel default route does not win '
+            '(table: ${_defaultRouteSnapshot(table)}) — capture cannot '
+            'be proven');
+        tunFail = 'default route through the tunnel does not win the '
+            'metric race — device traffic leaves direct';
       } else {
-        final deviceIp = res.ip!;
-        String? tunnelIp;
-        try {
-          tunnelIp = (await SocksProbe.exitInfo(port: _devicePort)).ip;
-        } catch (_) {}
         // Keep/teardown table lives in EgressGate.decide (pure, tested);
-        // the engine only renders the outcome's log lines here.
-        final decision = EgressGate.decide(
-          mode: gateCfg.mode,
-          deviceIp: deviceIp,
-          tunnelIp: tunnelIp,
-          rawIp: rawIp,
-        );
-        _logLine('device egress $deviceIp, tunnel exit ${tunnelIp ?? '?'}, '
-            'raw line ${rawIp ?? '?'} → ${decision.verdict}');
+        // the engine only renders the outcome's log lines here. A single
+        // leaky reading never tears the tunnel down on its own — see
+        // [_confirmEgressLeak].
+        var measured = await _measureEgress(gateCfg, rawIp);
+        if (measured.decision.outcome == EgressGateOutcome.teardownLeak) {
+          measured = await _confirmEgressLeak(gateCfg, rawIp, measured);
+        }
+        final decision = measured.decision;
         switch (decision.outcome) {
           case EgressGateOutcome.warnLeak:
             _logLine('egress gate WARN-ONLY: device traffic bypasses the '
-                'tunnel (egress $deviceIp is the raw line address) — '
+                'tunnel (egress ${measured.result.ip} is the raw line address) — '
                 'tunnel kept up per remote config');
             egressState = decision.egressState;
           case EgressGateOutcome.teardownLeak:
@@ -763,8 +773,8 @@ class WindowsEngine {
             egressState = decision.egressState;
           case EgressGateOutcome.gateOff:
           case EgressGateOutcome.probeFailed:
-            // Unreachable here: gate-off is handled above, and a failed
-            // probe never reaches this branch (res.ip is non-null).
+            // Gate-off is handled above; a failed probe reaches here
+            // from [_measureEgress] with its explicit unverified state.
             egressState = decision.egressState;
         }
       }
@@ -811,6 +821,177 @@ class WindowsEngine {
         ? 'System VPN active — $tunBackend (egress unverified)'
         : 'System VPN active — $tunBackend';
     _emit();
+  }
+
+  /// One egress measurement: the device path's egress, the tunnel exit
+  /// through the SOCKS listener, and the gate's verdict on the pair.
+  /// [excludeProbeTargets] skips probe targets already shown to be
+  /// routed out of the tunnel (see [_confirmEgressLeak]): URL hosts
+  /// and literal IPs alike. Never throws: a measurement that could
+  /// not run at all comes back as a probeFailed decision, not an
+  /// exception.
+  Future<({EgressGateDecision decision, DeviceEgressResult result})>
+      _measureEgress(
+    GateConfig gateCfg,
+    String? rawIp, {
+    Set<String> excludeProbeTargets = const {},
+  }) async {
+    final base = gateCfg.probes.isEmpty
+        ? SocksProbe.defaultEgressProbeUrls
+        : gateCfg.probes;
+    final urls = excludeProbeTargets.isEmpty
+        ? (gateCfg.probes.isEmpty ? null : gateCfg.probes)
+        : base
+            .where((u) =>
+                !excludeProbeTargets.contains(Uri.tryParse(u)?.host ?? ''))
+            .toList();
+    if (urls != null && urls.isEmpty) {
+      // Every probe target is bypassed: there is nothing left to
+      // measure with, and handing an empty list to deviceExitDetailed
+      // would silently fall back to the built-ins — including the very
+      // target just excluded. Unverified, tunnel kept.
+      _logLine('egress probe: all probe targets are bypassed — nothing '
+          'to measure; tunnel kept up, egress UNVERIFIED');
+      return (
+        decision: const EgressGateDecision(
+          outcome: EgressGateOutcome.unverified,
+          verdict: EgressVerdict.unknown,
+          egressState: 'unverified: egress probe targets bypassed',
+        ),
+        result: const DeviceEgressResult(
+            attempts: ['all egress probe targets bypassed']),
+      );
+    }
+    final res = await SocksProbe.deviceExitDetailed(probeUrls: urls);
+    for (final a in res.attempts) {
+      _logLine('egress probe: $a');
+    }
+    if (res.ip == null || res.ip!.isEmpty) {
+      // Nothing could be measured: keep the tunnel, say so loudly.
+      _logLine('device egress probe failed: no probe could run — '
+          'tunnel kept up, egress UNVERIFIED');
+      return (
+        decision: const EgressGateDecision(
+          outcome: EgressGateOutcome.probeFailed,
+          verdict: EgressVerdict.probeFailed,
+          egressState: 'unverified: all egress probes failed',
+        ),
+        result: res,
+      );
+    }
+    final deviceIp = res.ip!;
+    String? tunnelIp;
+    try {
+      tunnelIp = (await SocksProbe.exitInfo(port: _devicePort)).ip;
+    } catch (_) {}
+    final decision = EgressGate.decide(
+      mode: gateCfg.mode,
+      deviceIp: deviceIp,
+      tunnelIp: tunnelIp,
+      rawIp: rawIp,
+    );
+    _logLine('device egress $deviceIp, tunnel exit ${tunnelIp ?? '?'}, '
+        'raw line ${rawIp ?? '?'} → ${decision.verdict}');
+    return (decision: decision, result: res);
+  }
+
+  /// Second opinion on a teardown verdict from [_measureEgress].
+  ///
+  /// A single leaky reading is not a proven leak. Two things can fake
+  /// one, and both are checked here before anything is torn down:
+  ///
+  /// 1. The probe target itself may be routed out of the tunnel: a
+  ///    bypass route for the probe's own address (installed by the
+  ///    engine's upstream bypass, a core log line, or a user split
+  ///    rule) sends the probe direct, and its answer says nothing
+  ///    about the tunnel. Such a reading is invalid, so the leak is
+  ///    re-measured without that target instead.
+  /// 2. The probe may have raced the routes settling: the verdict is
+  ///    confirmed by a fresh measurement after a short delay, and only
+  ///    a leak that reproduces tears the tunnel down
+  ///    ([EgressGate.confirmLeak]).
+  Future<({EgressGateDecision decision, DeviceEgressResult result})>
+      _confirmEgressLeak(
+    GateConfig gateCfg,
+    String? rawIp,
+    ({EgressGateDecision decision, DeviceEgressResult result}) first,
+  ) async {
+    final bypassed = await _bypassedProbeTarget(first.result);
+    if (bypassed != null) {
+      _logLine('egress probe target $bypassed is bypassed via the '
+          'physical gateway — the leak reading is invalid; re-probing '
+          'without it');
+      // Exclude the target by IP and by URL host alike: a bypassed
+      // hostname target must not come back under its own name.
+      final firstHost = Uri.tryParse(first.result.probeUrl ?? '')?.host ?? '';
+      final excluded = {
+        bypassed,
+        if (firstHost.isNotEmpty) firstHost,
+      };
+      final second = await _measureEgress(gateCfg, rawIp,
+          excludeProbeTargets: excluded);
+      if (second.decision.outcome == EgressGateOutcome.teardownLeak) {
+        final again = await _bypassedProbeTarget(second.result);
+        if (again != null) {
+          _logLine('egress probe target $again is also bypassed — the '
+              'leak cannot be measured; keeping the tunnel, unverified');
+          return (
+            decision: EgressGateDecision(
+              outcome: EgressGateOutcome.unverified,
+              verdict: EgressVerdict.unknown,
+              egressState:
+                  'unverified: egress probe targets bypassed ($bypassed, $again)',
+            ),
+            result: second.result,
+          );
+        }
+      }
+      return second;
+    }
+    _logLine('egress gate: leak reported — confirming with a second '
+        'measurement before tearing the tunnel down');
+    await Future<void>.delayed(const Duration(seconds: 3));
+    final second = await _measureEgress(gateCfg, rawIp);
+    return (
+      decision: EgressGate.confirmLeak(first.decision, second.decision),
+      result: second.result,
+    );
+  }
+
+  /// The probe target behind [result]'s reading, when that target is
+  /// routed out of the tunnel instead of through it — null otherwise.
+  /// A literal target's address is its URL host; a hostname target is
+  /// resolved (best effort) through the system resolver. A reading
+  /// taken via such a target cannot prove a leak: the probe never rode
+  /// the tunnel, so its answer is the line's address by construction.
+  Future<String?> _bypassedProbeTarget(DeviceEgressResult res) async {
+    final url = res.probeUrl;
+    if (url == null || url.isEmpty) return null;
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.host.isEmpty) return null;
+    var targetIp = InternetAddress.tryParse(uri.host)?.address;
+    targetIp ??= await _resolveHost(uri.host);
+    if (targetIp == null) return null;
+    final row = Netsh.routeForDestination(
+        Netsh.parseRouteLines(await _routeTable()), targetIp);
+    if (row == null) return null;
+    // Via the tunnel when the winning row's interface is the TUN address.
+    if (row.interfaceAddress == tunIp || row.gateway == tunIp) return null;
+    return targetIp;
+  }
+
+  /// One IPv4 address for [host], best effort — null when the resolver
+  /// cannot answer. Only used to tie a hostname probe target to the
+  /// route table; a failure means "cannot judge", never an error.
+  Future<String?> _resolveHost(String host) async {
+    try {
+      final addrs = await InternetAddress.lookup(host)
+          .timeout(const Duration(seconds: 5));
+      for (final a in addrs) {
+        if (a.type == InternetAddressType.IPv4) return a.address;
+      }
+    } catch (_) {}
+    return null;
   }
 
   /// The honest degradation when no TUN captures the device: the system
@@ -1141,7 +1322,12 @@ class WindowsEngine {
         // A gateway/endpoint discovered after the bypass routes went in
         // needs its route now, not on the next connect — otherwise the
         // core's own traffic to it loops into the TUN.
-        if (_bypass.add(ip) && _bypassRoutesInstalled) {
+        // Except the egress gate's own probe targets: bypassing one of
+        // them sends the gate's probe itself out of the physical line,
+        // and the gate would read its own measurement as a leak.
+        if (SocksProbe.isEgressProbeTargetIp(ip)) {
+          _logLine('endpoint $ip is an egress probe target — not bypassed');
+        } else if (_bypass.add(ip) && _bypassRoutesInstalled) {
           unawaited(_installBypassRoute(ip));
         }
       }
@@ -1738,6 +1924,12 @@ class WindowsEngine {
   /// be told to send that network out of the physical gateway instead — the same
   /// mechanism the LAN bypass uses. Name-based rules stay Android-only on
   /// purpose (see [SplitRules.coreDirectEntries]).
+  ///
+  /// User rules are installed as written, even when one covers an egress
+  /// probe target: that is the user's explicit routing choice, and the
+  /// gate handles it at measurement time instead (a reading taken via a
+  /// bypassed target is invalid, never a leak — see
+  /// [_confirmEgressLeak]).
   Future<void> _bypassDirectRoutes(VpnSettings settings) async {
     final gw = _originalGw;
     final routes = SplitRules.windowsBypassRoutes(settings);
@@ -1878,6 +2070,11 @@ class WindowsEngine {
     // Copy: log lines arriving mid-loop add to _bypass, and iterating
     // the live set would throw.
     for (final ip in _bypass.toList()) {
+      // Probe targets are never bypassed (see [_installBypassRoute]).
+      if (SocksProbe.isEgressProbeTargetIp(ip)) {
+        _logLine('not bypassing $ip — it is an egress probe target');
+        continue;
+      }
       await Process.run(
           'route', ['add', ip, 'mask', '255.255.255.255', gw]);
     }
@@ -1894,6 +2091,14 @@ class WindowsEngine {
   /// bypass routes were installed (see [_onLog]): the core's own traffic
   /// to it must leave through the physical gateway, not the TUN.
   Future<void> _installBypassRoute(String ip) async {
+    // The egress gate measures the device path with these addresses: a
+    // bypass for one of them would send the probe itself direct, and
+    // the gate would read its own measurement as a leak. Probe targets
+    // are never upstreams — they are the ruler, not the road.
+    if (SocksProbe.isEgressProbeTargetIp(ip)) {
+      _logLine('not bypassing $ip — it is an egress probe target');
+      return;
+    }
     final gw = _originalGw;
     if (gw == null) return;
     final r = await Process.run(

@@ -101,6 +101,41 @@ Network Destination        Netmask          Gateway       Interface  Metric
 ===========================================================================
 ''';
 
+/// The tunnel is up (default metric 5 beats the physical 25), but a /32
+/// bypass route sends 1.1.1.1 out of the physical gateway — exactly how
+/// the egress gate's own probe target gets routed out of the tunnel and
+/// the gate reads its own measurement as a leak (field case 2026-12-08).
+const _routePrintWithBypass = '''
+Active Routes:
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0         On-link         198.18.0.1       5
+          0.0.0.0          0.0.0.0      192.168.1.1     192.168.1.50      25
+          1.1.1.1  255.255.255.255      192.168.1.1     192.168.1.50      25
+      162.159.192.0    255.255.240.0      192.168.1.1     192.168.1.50      25
+===========================================================================
+''';
+
+/// Same table, but the physical default has metric 5 — tied with the
+/// tunnel's. Windows may send traffic either way, so the tunnel cannot
+/// be said to win.
+const _routePrintMetricTie = '''
+Active Routes:
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0         On-link         198.18.0.1       5
+          0.0.0.0          0.0.0.0      192.168.1.1     192.168.1.50       5
+===========================================================================
+''';
+
+/// The physical default (metric 5) beats the tunnel's (metric 25): the
+/// tunnel genuinely cannot capture the machine.
+const _routePrintPhysicalWins = '''
+Active Routes:
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0         On-link         198.18.0.1      25
+          0.0.0.0          0.0.0.0      192.168.1.1     192.168.1.50       5
+===========================================================================
+''';
+
 void main() {
   group('netsh interface parsing', () {
     test('reads index, state and names that contain spaces', () {
@@ -229,6 +264,78 @@ void main() {
           0.0.0.0          0.0.0.0      198.18.0.1     198.18.0.1      6
 ''';
       expect(Netsh.parseGateway(onlyTunnel, ignore: '198.18.0.1'), isNull);
+    });
+
+    test('tunDefaultWins needs the tunnel default strictly lowest', () {
+      // Field shape: tunnel metric 5/6 beats the physical 25.
+      expect(Netsh.tunDefaultWins(_routePrintFullOnLink, '198.18.0.1'),
+          isTrue);
+      expect(Netsh.tunDefaultWins(_routePrintTunFirst, '198.18.0.1'),
+          isTrue);
+      expect(Netsh.tunDefaultWins(_routePrintPersianOnLink, '198.18.0.1'),
+          isTrue);
+      // A lone tunnel default wins by definition.
+      expect(
+          Netsh.tunDefaultWins(_routePrintTunnelOnLinkOnly, '198.18.0.1'),
+          isTrue);
+      // No tunnel default at all: nothing wins.
+      expect(Netsh.tunDefaultWins(_routePrintRealOnly, '198.18.0.1'),
+          isFalse);
+      // A tie means Windows may send traffic either way — not a win.
+      expect(Netsh.tunDefaultWins(_routePrintMetricTie, '198.18.0.1'),
+          isFalse);
+      // A physical default with a lower metric genuinely wins.
+      expect(Netsh.tunDefaultWins(_routePrintPhysicalWins, '198.18.0.1'),
+          isFalse);
+    });
+
+    test('routeForDestination finds the longest-prefix winner', () {
+      final rows = Netsh.parseRouteLines(_routePrintWithBypass);
+      // The /32 bypass beats the default for its exact address.
+      final bypassed = Netsh.routeForDestination(rows, '1.1.1.1');
+      expect(bypassed, isNotNull);
+      expect(bypassed!.destination, '1.1.1.1');
+      expect(bypassed.gateway, '192.168.1.1');
+      expect(bypassed.interfaceAddress, '192.168.1.50');
+      // The other probe literal has no bypass: the tunnel default wins.
+      final tunneled = Netsh.routeForDestination(rows, '1.0.0.1');
+      expect(tunneled, isNotNull);
+      expect(tunneled!.interfaceAddress, '198.18.0.1');
+      expect(tunneled.metric, 5);
+      // A WARP-range address matches the /20 bypass, not the default.
+      final warp = Netsh.routeForDestination(rows, '162.159.200.5');
+      expect(warp, isNotNull);
+      expect(warp!.destination, '162.159.192.0');
+      // An unrelated address rides the lowest-metric default: the tunnel.
+      final other = Netsh.routeForDestination(rows, '8.8.8.8');
+      expect(other, isNotNull);
+      expect(other!.interfaceAddress, '198.18.0.1');
+    });
+
+    test('routeForDestination returns null when nothing matches', () {
+      expect(
+          Netsh.routeForDestination(
+              Netsh.parseRouteLines(_routePrintWithBypass), 'not-an-ip'),
+          isNull);
+      expect(
+          Netsh.routeForDestination(
+              Netsh.parseRouteLines(_routePrintWithBypass), ''),
+          isNull);
+      expect(Netsh.routeForDestination(const [], '1.1.1.1'), isNull);
+    });
+
+    test('routeForDestination prefers a covering /24 over the default',
+        () {
+      const table = '''
+          0.0.0.0          0.0.0.0         On-link         198.18.0.1       5
+          0.0.0.0          0.0.0.0      192.168.1.1     192.168.1.50      25
+          1.1.1.0    255.255.255.0      192.168.1.1     192.168.1.50      25
+''';
+      final row = Netsh.routeForDestination(
+          Netsh.parseRouteLines(table), '1.1.1.1');
+      expect(row, isNotNull);
+      expect(row!.destination, '1.1.1.0');
+      expect(row.gateway, '192.168.1.1');
     });
   });
 
