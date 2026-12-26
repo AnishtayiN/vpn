@@ -1089,18 +1089,44 @@ class NimbusVpnService : VpnService() {
         } catch (_: Throwable) {
         }
         // TProxyStopService joins the tunnel worker; a native call of
-        // unbounded duration never runs on the lifecycle thread.
+        // unbounded duration never runs on the lifecycle thread. The TUN fd
+        // must stay open until the worker is really gone: closing it while
+        // HEV still splices on it lets the fd number be reused by an
+        // unrelated socket that HEV then reads/writes. If the worker does
+        // not stop within the bound we leak this one fd rather than risk
+        // that reuse (fail closed).
+        val closingTun = tun
+        tun = null
         io.execute {
             try {
                 TProxyService.TProxyStopService()
             } catch (_: Throwable) {
             }
+            val deadline = System.currentTimeMillis() + BRIDGE_HANDOVER_MS
+            var running = true
+            while (running && System.currentTimeMillis() < deadline) {
+                running = try {
+                    TProxyService.TProxyIsRunning()
+                } catch (_: Throwable) {
+                    false
+                }
+                if (running) {
+                    try {
+                        Thread.sleep(100)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
+            if (!running) {
+                try {
+                    closingTun?.close()
+                } catch (_: Exception) {
+                }
+            } else {
+                sendLog("HEV worker still running; TUN fd kept open to avoid fd reuse")
+            }
         }
-        try {
-            tun?.close()
-        } catch (_: Exception) {
-        }
-        tun = null
         stopCoreOnly()
     }
 

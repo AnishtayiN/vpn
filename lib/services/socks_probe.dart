@@ -435,7 +435,7 @@ class SocksProbe {
     String host = '127.0.0.1',
     int port = 1819,
   }) async {
-    final r = await httpGet(
+    final r = await httpsGet(
       'www.cloudflare.com',
       '/cdn-cgi/trace',
       host: host,
@@ -455,45 +455,20 @@ class SocksProbe {
   /// and any "exit country" shown elsewhere is really the user's own.
   static Future<({String ip, String country, int pingMs})> rawInfo() async {
     Object? lastError;
-    for (final target in _targets) {
-      Socket? socket;
+    // HTTPS IP-literal trace, direct (no SOCKS): a plain-HTTP answer on
+    // the raw line can be forged by the ISP's transparent proxy, which
+    // would fake the leak check's "raw" side (Phase 2.2).
+    for (final url in defaultEgressProbeUrls) {
       try {
-        final sw = Stopwatch()..start();
-        // Straight to the address, no SOCKS anywhere: this has to fail if the
-        // line is filtered, because that is the answer we are after.
-        final s = await Socket.connect(target[0], 80,
+        final r = await _directGetUri(Uri.parse(url),
             timeout: const Duration(seconds: 8));
-        socket = s;
-        s.setOption(SocketOption.tcpNoDelay, true);
-        s.write('GET ${target[1]} HTTP/1.0\r\n'
-            'Host: ${target[0]}\r\n'
-            'User-Agent: voidrau-probe\r\n\r\n');
-        await s.flush();
-        final chunks = BytesBuilder();
-        await for (final data in s.timeout(const Duration(seconds: 8))) {
-          chunks.add(data);
-          if (chunks.length > 8192) break;
-          final text = utf8.decode(chunks.toBytes(), allowMalformed: true);
-          if (text.contains('\r\n\r\n') && text.length > 64) break;
-        }
-        sw.stop();
-        final body = utf8.decode(chunks.takeBytes(), allowMalformed: true);
-        final trace = parseTrace(body);
-        final ip = (trace['ip'] ?? '').trim();
-        if (ip.isEmpty) {
+        final exit = traceExit(r.body);
+        if (exit == null) {
           throw const SocketException('no address in the answer');
         }
-        return (
-          ip: ip,
-          country: countryCode(trace['loc'] ?? ''),
-          pingMs: sw.elapsedMilliseconds,
-        );
+        return (ip: exit.ip, country: exit.country, pingMs: r.pingMs);
       } catch (e) {
         lastError = e;
-      } finally {
-        // The socket must die on timeout/error too, not just on the
-        // success path — a timed-out read used to leak it.
-        socket?.destroy();
       }
     }
     throw SocketException('raw address lookup failed: $lastError');
@@ -504,7 +479,7 @@ class SocksProbe {
   /// sees after connecting.
   ///
   /// Cloudflare's trace answers both in one request; when it is unreachable or
-  /// anonymised (Tor's `T1`, Cloudflare's `XX`), a plain-HTTP geo lookup goes
+  /// anonymised (Tor's `T1`, Cloudflare's `XX`), an HTTPS geo lookup goes
   /// through the same SOCKS listener so the card still has something to show.
   static Future<({String ip, String country, String colo, int pingMs})> exitInfo({
     String host = '127.0.0.1',
@@ -512,7 +487,9 @@ class SocksProbe {
   }) async {
     Object? lastError;
     try {
-      final r = await httpGet(
+      // TLS only (Phase 2.2): the exit country decides the exit filter,
+      // so a forgeable plain-HTTP answer must never supply it.
+      final r = await httpsGet(
         'www.cloudflare.com',
         '/cdn-cgi/trace',
         host: host,
@@ -544,17 +521,17 @@ class SocksProbe {
       lastError = e;
     }
     try {
-      final r = await httpGet(
-        'ip-api.com',
-        '/json/?fields=status,countryCode,query',
+      final r = await httpsGet(
+        'ipapi.co',
+        '/json/',
         host: host,
         port: port,
         timeout: const Duration(seconds: 10),
       );
       final json = jsonDecode(r.body) as Map<String, dynamic>;
       return (
-        ip: '${json['query'] ?? ''}'.trim(),
-        country: countryCode('${json['countryCode'] ?? ''}'),
+        ip: '${json['ip'] ?? ''}'.trim(),
+        country: countryCode('${json['country_code'] ?? ''}'),
         colo: '',
         pingMs: r.pingMs,
       );
@@ -642,11 +619,9 @@ class SocksProbe {
         if (headEnd == -1 && chunks.length > 8192) break;
         if (headEnd != -1) {
           final statusLine = text.split('\r\n').first;
-          statusOk = statusLine.startsWith('HTTP/') &&
-              (statusLine.contains(' 200') ||
-                  statusLine.contains(' 204') ||
-                  statusLine.contains(' 301') ||
-                  statusLine.contains(' 302'));
+          // Phase 2.2 fail-closed: a 301/302 is a captive portal or a
+          // redirect body, never proof of a healthy tunnel.
+          statusOk = isSuccessStatusLine(statusLine);
           final body = text.substring(headEnd + 4);
           if (statusOk &&
               (body.isNotEmpty ||
@@ -667,6 +642,105 @@ class SocksProbe {
       return (body: body, pingMs: sw.elapsedMilliseconds);
     } finally {
       await iter.cancel();
+      socket.destroy();
+    }
+  }
+
+  /// True only for HTTP 200/204 status lines. Redirects (3xx) are
+  /// captive-portal/redirect answers and must never count as liveness
+  /// or exit proof (Phase 2.2). Pure for unit tests.
+  static bool isSuccessStatusLine(String statusLine) {
+    if (!statusLine.startsWith('HTTP/')) return false;
+    final parts = statusLine.split(' ');
+    if (parts.length < 2) return false;
+    final code = int.tryParse(parts[1]);
+    return code == 200 || code == 204;
+  }
+
+  /// HTTPS GET through SOCKS5 (CONNECT 443 + TLS with SNI/cert validation
+  /// for [name]). Exit-country answers are only trusted over TLS: a
+  /// hostile exit can forge a plain-HTTP `loc=` (Phase 2.2).
+  static Future<({String body, int pingMs})> httpsGet(
+    String name,
+    String path, {
+    String host = '127.0.0.1',
+    int port = 1819,
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final sw = Stopwatch()..start();
+    final socket = await Socket.connect(host, port, timeout: timeout);
+    socket.setOption(SocketOption.tcpNoDelay, true);
+    final stash = <int>[];
+    final iter = StreamIterator<List<int>>(socket);
+    Future<Uint8List> readN(int n) async {
+      while (stash.length < n) {
+        if (!await iter.moveNext().timeout(timeout)) {
+          throw const SocketException('SOCKS short read');
+        }
+        stash.addAll(iter.current);
+      }
+      final out = Uint8List.fromList(stash.take(n).toList());
+      stash.removeRange(0, n);
+      return out;
+    }
+
+    SecureSocket? secure;
+    try {
+      socket.add(Uint8List.fromList([0x05, 0x01, 0x00]));
+      await socket.flush();
+      final greet = await readN(2);
+      if (greet[0] != 0x05 || greet[1] != 0x00) {
+        throw const SocketException('SOCKS5 handshake failed');
+      }
+      final target = utf8.encode(name);
+      final req = BytesBuilder()
+        ..add([0x05, 0x01, 0x00, 0x03, target.length])
+        ..add(target)
+        ..add([0x01, 0xbb]); // port 443
+      socket.add(req.toBytes());
+      await socket.flush();
+      final reply = await readN(4);
+      if (reply[1] != 0x00) {
+        throw SocketException('SOCKS connect status ${reply[1]}');
+      }
+      if (reply[3] == 0x01) {
+        await readN(6);
+      } else if (reply[3] == 0x04) {
+        await readN(18);
+      } else if (reply[3] == 0x03) {
+        final n = (await readN(1))[0];
+        await readN(n + 2);
+      }
+      if (stash.isNotEmpty) {
+        throw const SocketException('unexpected bytes before TLS');
+      }
+      await iter.cancel();
+      secure = await SecureSocket.secure(socket, host: name)
+          .timeout(timeout);
+      secure.write('GET $path HTTP/1.0\r\n'
+          'Host: $name\r\nUser-Agent: voidrau-probe\r\n\r\n');
+      await secure.flush();
+      final chunks = BytesBuilder();
+      await for (final data in secure.timeout(timeout)) {
+        chunks.add(data);
+        if (chunks.length > 16384) break;
+        final text = utf8.decode(chunks.toBytes(), allowMalformed: true);
+        final headEnd = text.indexOf('\r\n\r\n');
+        if (headEnd != -1 && text.length > headEnd + 4) break;
+      }
+      sw.stop();
+      final text = utf8.decode(chunks.takeBytes(), allowMalformed: true);
+      final headEnd = text.indexOf('\r\n\r\n');
+      final statusLine = text.split('\r\n').first;
+      if (!isSuccessStatusLine(statusLine)) {
+        throw SocketException('HTTPS probe status: $statusLine');
+      }
+      return (
+        body: headEnd == -1 ? text : text.substring(headEnd + 4),
+        pingMs: sw.elapsedMilliseconds,
+      );
+    } finally {
+      secure?.destroy();
       socket.destroy();
     }
   }

@@ -162,6 +162,76 @@ void main() {
       expect(jsonEncode(cfg).contains('domainFronting'), isFalse);
     });
 
+    test('serverless masks are actually routed to (Phase 2.1)', () {
+      final cfg = XrayConfigBuilder.build(
+        VpnSettings(xrayMode: XrayMode.serverless),
+      );
+      final rules =
+          ((cfg['routing'] as Map)['rules'] as List).cast<Map>();
+      expect(
+        rules.any((r) =>
+            r['outboundTag'] == 'udp-noise' && r['network'] == 'udp'),
+        isTrue,
+      );
+      expect(
+        rules.any((r) =>
+            r['outboundTag'] == 'http-fragment' && r['port'] == '80'),
+        isTrue,
+      );
+      // Every outbound except the blackhole is reachable by a rule.
+      final routed = rules.map((r) => r['outboundTag']).toSet();
+      for (final o in (cfg['outbounds'] as List).cast<Map>()) {
+        if (o['tag'] == 'block' || o['tag'] == 'direct') continue;
+        expect(routed, contains(o['tag']), reason: '${o['tag']} unrouted');
+      }
+    });
+
+    test('chain configs contain no JSON nulls and validate credentials', () {
+      bool hasNull(Object? v) =>
+          v == null ||
+          (v is Map && v.values.any(hasNull)) ||
+          (v is List && v.any(hasNull));
+      final out = chainProxyOutbound(_vlessLink);
+      expect(hasNull(out), isFalse);
+      expect(
+        () => chainProxyOutbound(
+            'vless://11111111-2222-4333-8444-555555555555@example.com:443'
+            '?type=tcp&security=reality#x'),
+        throwsFormatException,
+      );
+      expect(
+        () => chainProxyOutbound(
+            'vless://11111111-2222-4333-8444-555555555555@example.com:443'
+            '?type=http&security=tls#x'),
+        throwsFormatException,
+      );
+      final split = chainProxyOutbound(
+          'vless://11111111-2222-4333-8444-555555555555@example.com:443'
+          '?type=splithttp&security=tls&path=%2Fx#x');
+      expect((split['streamSettings'] as Map)['network'], 'xhttp');
+      expect(
+          (split['streamSettings'] as Map).containsKey('xhttpSettings'),
+          isTrue);
+    });
+
+    test('hysteria2 salamander is a finalmask, not hysteriaSettings', () {
+      final out = chainProxyOutbound(
+          'hysteria2://secret@example.com:443?sni=example.com'
+          '&obfs=salamander&obfs-password=obfspw&mport=20000-30000#hy');
+      final stream = out['streamSettings'] as Map;
+      expect((stream['hysteriaSettings'] as Map).containsKey('obfsPassword'),
+          isFalse);
+      final masks = ((stream['finalmask'] as Map)['udp'] as List).cast<Map>();
+      expect(masks.first['type'], 'salamander');
+      expect((masks.first['settings'] as Map)['password'], 'obfspw');
+      expect(masks.last['type'], 'udphop');
+      expect(
+        () => chainProxyOutbound(
+            'hysteria2://secret@example.com:443?obfs=salamander#hy'),
+        throwsFormatException,
+      );
+    });
+
     test('serverless never takes a chain exit', () {
       final cfg = XrayConfigBuilder.build(
         VpnSettings(

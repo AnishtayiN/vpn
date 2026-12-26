@@ -119,7 +119,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                       port: \(config.port)
                       udp: udp
                     misc:
-                      task-stack-size: 24576
+                      task-stack-size: 36864
                       tcp-buffer-size: 16384
                       max-session-count: 128
                       log-level: warn

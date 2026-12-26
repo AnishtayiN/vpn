@@ -378,8 +378,21 @@ class XrayConfigBuilder {
             'ip': ['geoip:private'],
             'outboundTag': 'direct',
           },
-          if (hasChain) {'type': 'field', 'outboundTag': 'exit'},
-          {'type': 'field', 'outboundTag': 'proxy'},
+          // Serverless masks must actually be routed to (Phase 2.1): UDP
+          // (QUIC/DNS) through the noise outbound, plain HTTP (port 80)
+          // through the 1-1 fragment outbound. Without these rules both
+          // outbounds were dead and the toggles did nothing.
+          if (mode == XrayMode.serverless && settings.serverlessNoise)
+            {'type': 'field', 'network': 'udp', 'outboundTag': 'udp-noise'},
+          if (mode == XrayMode.serverless && settings.serverlessFragment)
+            {'type': 'field', 'port': '80', 'outboundTag': 'http-fragment'},
+          // Catch-alls need an effective field: a bare outboundTag rule
+          // is rejected by the pinned core ("this rule has no effective
+          // fields") and the whole config fails to start (found by the
+          // Phase 2.1 config-matrix CI job).
+          if (hasChain)
+            {'type': 'field', 'network': 'tcp,udp', 'outboundTag': 'exit'},
+          {'type': 'field', 'network': 'tcp,udp', 'outboundTag': 'proxy'},
         ],
       },
       'dns': {
