@@ -31,7 +31,17 @@ class ContractTests(unittest.TestCase):
         swift = (ROOT / 'overlays/ios/Shared/TunnelConfiguration.swift').read_text()
         keys = set(re.findall(r"['\"](AETHER_[A-Z0-9_]+)['\"]", dart))
         allowed = set(re.findall(r'"(AETHER_[A-Z0-9_]+)"', swift))
-        self.assertTrue(keys <= allowed, f'Swift validator is missing: {keys - allowed}')
+        # Phase 3.7: Psiphon/Tor keys are rejected on iOS (no binaries in
+        # the bundle, fork/exec forbidden in extensions; IosPolicy turns
+        # hops off so Dart never emits them there). Every other Dart key
+        # must be in the Swift allowlist.
+        forbidden = {k for k in keys
+                     if k.startswith(('AETHER_PSIPHON', 'AETHER_TOR'))}
+        self.assertTrue(forbidden, 'expected Dart to name psiphon/tor keys')
+        self.assertFalse(forbidden & allowed,
+                         f'Swift validator must reject: {forbidden & allowed}')
+        self.assertTrue(keys - forbidden <= allowed,
+                        f'Swift validator is missing: {keys - forbidden - allowed}')
 
     def test_hev_stack_covers_splice_buffer(self):
         # Upstream rule (mirrored on Android): the TCP splice buffer lives on

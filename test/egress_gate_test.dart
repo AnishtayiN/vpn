@@ -173,7 +173,7 @@ void main() {
       expect(
         r.attempts.any((a) =>
             a.startsWith('ftp://1.1.1.1/cdn-cgi/trace') &&
-            a.contains('skipped (not an http(s) URL)')),
+            a.contains('skipped (not an https URL)')),
         isTrue,
       );
     });

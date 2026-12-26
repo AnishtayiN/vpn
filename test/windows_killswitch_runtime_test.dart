@@ -97,7 +97,7 @@ void main() {
     test('engage with no exes still allows loopback and DHCP, then flips',
         () {
       final cmds = KillSwitchPlan.engageCommands([]);
-      expect(cmds, hasLength(3));
+      expect(cmds, hasLength(4)); // loopback v4+v6, DHCP, flip
       expect(cmds.last, [
         'advfirewall',
         'set',
@@ -114,7 +114,7 @@ void main() {
           restorePolicy: KillSwitchPlan.defaultPolicy, ruleCount: 0);
       expect(cmds.first[4], KillSwitchPlan.defaultPolicy);
       final deletes = cmds.where((c) => c.contains('delete')).toList();
-      expect(deletes, hasLength(2));
+      expect(deletes, hasLength(3)); // loopback v4+v6, DHCP
       expect(
         deletes.every((d) =>
             d.any((a) => a.startsWith('name=${KillSwitchPlan.rulePrefix}'))),

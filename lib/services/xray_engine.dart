@@ -105,6 +105,18 @@ class XrayEngine {
 
   String get _configPath => p.join(_windowsRuntimeDir, 'xray.json');
 
+  /// Phase 3.7: delete a stale xray.json left by a crash/kill. The
+  /// generated config carries the WARP private key / Worker UUID, so
+  /// it must not survive on disk between runs. Called at app startup
+  /// (controller boot, Windows) and again before each Windows start.
+  /// Best effort, never throws; no-op off Windows.
+  static Future<void> deleteStaleWindowsConfig() async {
+    if (!Platform.isWindows) return;
+    try {
+      await File(p.join(_windowsRuntimeDir, 'xray.json')).delete();
+    } catch (_) {}
+  }
+
   /// Starts Xray from a config built by [XrayConfigBuilder]. On Android,
   /// when [vpnMode] is true the native side opens its own VpnService
   /// first and hands Xray the TUN file descriptor (proxy mode passes no
@@ -115,6 +127,7 @@ class XrayEngine {
   Future<void> start(
     String configJson, {
     bool vpnMode = true,
+    bool killSwitch = true,
   }) async {
     requireSupported();
     if (_running) return;
@@ -126,6 +139,7 @@ class XrayEngine {
       await _channel.invokeMethod('startXray', {
         'config': configJson,
         'mode': vpnMode ? 'vpn' : 'proxy',
+        'killSwitch': killSwitch,
       });
       _running = true;
     } on PlatformException catch (e) {
@@ -148,6 +162,7 @@ class XrayEngine {
             '$asset not found next to xray.exe — reinstall VoidrauVPN');
       }
     }
+    await deleteStaleWindowsConfig();
     await File(_configPath).writeAsString(configJson);
     _procExited = false;
     _lastError = '';

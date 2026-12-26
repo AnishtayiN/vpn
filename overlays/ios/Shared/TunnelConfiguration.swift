@@ -20,11 +20,13 @@ struct TunnelConfiguration {
               let lines = values["env"] as? [String] else {
             throw TunnelFailure.message("Invalid or unsupported iOS VPN configuration")
         }
-        // Every key Aether 2.1.0 understands. The app's own policy decides what
-        // an iOS tunnel may actually ask for (no Psiphon/Tor binaries ship in
-        // the bundle, so chains stay off and their keys are never produced),
-        // while the native shim pins the profile and the netstack buffers to
-        // values that fit an extension's memory budget.
+        // Allowlist of keys an iOS tunnel may ask for. Phase 3.7:
+        // AETHER_PSIPHON*/AETHER_TOR* are deliberately NOT allowed —
+        // no Psiphon/Tor binaries ship in the bundle and fork/exec is
+        // forbidden in packet-tunnel extensions, so a config naming
+        // them is invalid here, not merely unused. The native shim
+        // pins the profile and netstack buffers to values that fit an
+        // extension's memory budget.
         let allowed: Set<String> = [
             "AETHER_PROTOCOL", "AETHER_SCAN", "AETHER_IP", "AETHER_NOIZE",
             "AETHER_SOCKS", "AETHER_CONFIG", "AETHER_QUICK_RECONNECT",
@@ -36,11 +38,7 @@ struct TunnelConfiguration {
             "AETHER_QUIC_V2", "AETHER_ECH",
             "AETHER_EXIT_LOC", "AETHER_EXIT_LOC_SECS",
             "AETHER_ROUTE_DIRECT", "AETHER_ROUTE_BLOCK",
-            "AETHER_HTTP_PROXY",
-            "AETHER_PSIPHON", "AETHER_PSIPHON_REGION", "AETHER_PSIPHON_MODE",
-            "AETHER_PSIPHON_HTTP", "AETHER_PSIPHON_BIND", "AETHER_PSIPHON_DIR",
-            "AETHER_TOR", "AETHER_TOR_COUNTRY", "AETHER_TOR_HTTP",
-            "AETHER_TOR_BIND", "AETHER_TOR_DIR"
+            "AETHER_HTTP_PROXY"
         ]
         var env: [String: String] = [:]
         for line in lines {

@@ -44,7 +44,10 @@ final class VPNPlugin: NSObject, FlutterStreamHandler {
     private func handle(_ call: FlutterMethodCall, reply: @escaping FlutterResult) {
         switch call.method {
         case "prepareVpn":
-            if UserDefaults.standard.bool(forKey: "vpnDisclosureAccepted") { reply(true); return }
+            // V2: the disclosure text was corrected (Phase 3.7) to name
+            // the actual protocol generically, so prior acceptance of
+            // the old always-WARP text does not carry over.
+            if UserDefaults.standard.bool(forKey: "vpnDisclosureAcceptedV2") { reply(true); return }
             guard let presenter = UIApplication.shared.connectedScenes
                 .compactMap({ $0 as? UIWindowScene }).flatMap({ $0.windows })
                 .first(where: { $0.isKeyWindow })?.rootViewController else {
@@ -52,12 +55,12 @@ final class VPNPlugin: NSObject, FlutterStreamHandler {
             }
             let fa = Locale.preferredLanguages.first?.hasPrefix("fa") == true
             let text = fa
-                ? "ترافیک دستگاه از طریق تونل Cloudflare WARP منتقل می‌شود. آدرس IP و درخواست‌های اتصال برای سرویس‌دهنده قابل مشاهده است. بررسی اتصال و IP با سرویس‌های عمومی انجام می‌شود؛ گزارش‌ها محلی هستند مگر خودتان به اشتراک بگذارید. این سرویس با Cloudflare وابستگی رسمی ندارد. ادامه می‌دهید؟"
-                : "Device traffic is routed through Cloudflare WARP. Your IP and connection requests are visible to that provider. Connectivity and exit-IP checks contact public services. Diagnostics stay on-device unless you share them. This app is not affiliated with Cloudflare. Continue?"
+                ? "ترافیک دستگاه از طریق پروتکل و سرویس‌دهندهٔ انتخاب‌شده در تنظیمات (برای نمونه MASQUE یا WireGuard روی Cloudflare WARP) منتقل می‌شود. آدرس IP و درخواست‌های اتصال برای آن سرویس‌دهنده قابل مشاهده است. بررسی اتصال و IP با سرویس‌های عمومی انجام می‌شود؛ گزارش‌ها محلی هستند مگر خودتان به اشتراک بگذارید. این برنامه وابستگی رسمی به هیچ سرویس‌دهنده‌ای ندارد. ادامه می‌دهید؟"
+                : "Device traffic is routed through the protocol and provider selected in settings (for example MASQUE or WireGuard via Cloudflare WARP). Your IP and connection requests are visible to that provider. Connectivity and exit-IP checks contact public services. Diagnostics stay on-device unless you share them. This app is not affiliated with any provider. Continue?"
             let alert = UIAlertController(title: "VoidrauVPN", message: text, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: fa ? "لغو" : "Cancel", style: .cancel) { _ in reply(false) })
             alert.addAction(UIAlertAction(title: fa ? "ادامه" : "Continue", style: .default) { _ in
-                UserDefaults.standard.set(true, forKey: "vpnDisclosureAccepted")
+                UserDefaults.standard.set(true, forKey: "vpnDisclosureAcceptedV2")
                 reply(true)
             })
             presenter.present(alert, animated: true)

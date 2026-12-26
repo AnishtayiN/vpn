@@ -95,8 +95,8 @@ class _LicenseGatePageState extends State<LicenseGatePage> {
             SnackBar(
               content: Text(
                 s.isFa
-                    ? 'کد لایسنس پیدا و جای‌گذاری شد: $extracted'
-                    : 'License key detected: $extracted',
+                    ? 'کد لایسنس پیدا و جای‌گذاری شد: ${LicenseService.maskKey(extracted)}'
+                    : 'License key detected: ${LicenseService.maskKey(extracted)}',
               ),
               duration: const Duration(seconds: 2),
             ),
@@ -109,8 +109,8 @@ class _LicenseGatePageState extends State<LicenseGatePage> {
             SnackBar(
               content: Text(
                 s.isFa
-                    ? 'کد لایسنس معتبری در کلیپ‌بورد یافت نشد (فرمت: VDRV-XXXX-XXXX-XXXX)'
-                    : 'No valid key found in clipboard (format: VDRV-XXXX-XXXX-XXXX)',
+                    ? 'کد لایسنس معتبری در کلیپ‌بورد یافت نشد (فرمت: VDRV-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX؛ کدهای قدیمی VDRV-XXXX-XXXX-XXXX هم پذیرفته می‌شوند)'
+                    : 'No valid key found in clipboard (format: VDRV-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX; legacy VDRV-XXXX-XXXX-XXXX keys also work)',
               ),
             ),
           );
@@ -178,7 +178,7 @@ class _LicenseGatePageState extends State<LicenseGatePage> {
                     fontWeight: FontWeight.w600,
                   ),
                   decoration: InputDecoration(
-                    hintText: 'VDRV-XXXX-XXXX-XXXX',
+                    hintText: 'VDRV-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX',
                     filled: true,
                     fillColor: VoidrauTheme.surfaceOf(context),
                     prefixIcon: const Icon(Icons.vpn_key_rounded, size: 20),

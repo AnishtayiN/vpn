@@ -203,6 +203,19 @@ class UpdateService {
         parsed.path.contains('/$owner/$repo/');
   }
 
+  /// Safe local filename for a downloaded update asset (Phase 3.7):
+  /// basename only, `[A-Za-z0-9._-]` only, never a leading dot, never
+  /// empty. A crafted asset name (`../../x`, `a&b.exe`, `x y.apk`)
+  /// cannot traverse out of the updates dir or smuggle shell syntax
+  /// into the installer launch. Pure, for unit tests.
+  static String sanitizeAssetName(String name) {
+    var base = name.split(RegExp(r'[/\\]')).last.trim();
+    base = base.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    base = base.replaceAll(RegExp(r'^\.+'), '');
+    if (base.isEmpty || base == '.' || base == '..') return 'update.bin';
+    return base;
+  }
+
   Future<File> download({
     required String url,
     String? expectedSha256,
@@ -211,9 +224,14 @@ class UpdateService {
     if (!_allowedUrl(url)) {
       throw const HttpException('update URL is not from this repository');
     }
-    final dir = await getTemporaryDirectory();
-    final name = url.split('/').last;
-    final file = File(p.join(dir.path, name));
+    // Phase 3.7: downloads land in the updates/ subdir — the only
+    // tree the Android FileProvider exposes (file_paths.xml).
+    final tmp = await getTemporaryDirectory();
+    final dir = Directory(p.join(tmp.path, 'updates'));
+    await dir.create(recursive: true);
+    final segments = Uri.tryParse(url)?.pathSegments ?? const <String>[];
+    final rawName = segments.isNotEmpty ? segments.last : url.split('/').last;
+    final file = File(p.join(dir.path, sanitizeAssetName(rawName)));
     final client = HttpClient();
     try {
       final req = await client.getUrl(Uri.parse(url));
@@ -247,7 +265,9 @@ class UpdateService {
             'refusing to install update without a valid sha-256 digest');
       }
       {
-        final hash = sha256.convert(await file.readAsBytes()).toString();
+        // Stream-hash: a large installer must not be read whole into RAM.
+        final hash =
+            (await sha256.bind(file.openRead()).first).toString();
         if (hash.toLowerCase() != expectedSha256.toLowerCase()) {
           await file.delete();
           throw const FileSystemException('SHA-256 mismatch');

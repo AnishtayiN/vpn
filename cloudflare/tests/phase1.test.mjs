@@ -63,5 +63,28 @@ const paidLic = JSON.stringify({ key: 'VDRV-AAAA-BBBB-CCCC', telegramId: '222', 
   const r = await worker.fetch(new Request('https://x/setup'), env, {});
   ok('/setup without diag key forbidden', r.status === 403);
 }
+// 3.6 licence key via POST body / header; legacy GET still works
+{
+  const env = mockEnv({ 'lic:VDRV-AAAA-BBBB-CCCC': paidLic });
+  const r = await worker.fetch(new Request('https://x/api/license', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ key: 'vdrv-aaaa-bbbb-cccc', deviceId: 'dev-post-123', deviceName: 'Android 12', platform: 'android', appVersion: '1.9.4' }),
+  }), env, {});
+  const j = await r.json();
+  ok('POST body licence check registers session', r.status === 200 && j.ok === true && !!j.sessionId);
+  const r2 = await worker.fetch(new Request('https://x/api/status', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer VDRV-AAAA-BBBB-CCCC' },
+    body: JSON.stringify({ deviceId: 'dev-post-123' }),
+  }), env, {});
+  const j2 = await r2.json();
+  ok('Authorization header + POST status', r2.status === 200 && j2.ok === true && j2.sessionActive === true);
+  const r3 = await worker.fetch(new Request('https://x/api/license', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ deviceId: 'dev-post-123' }),
+  }), env, {});
+  ok('POST without key -> 400 missing-key', r3.status === 400);
+}
 console.log(fails ? `${fails} FAILURES` : 'ALL PASS');
 process.exit(fails ? 1 : 0);

@@ -169,6 +169,43 @@ class _SetupWizardPageState extends State<SetupWizardPage> {
       final api = CloudflareApi(token);
       final WorkerDeploy deployed;
       try {
+        // Phase 3.5: warn before overwriting an existing Worker of the
+        // same name that is not our own previous deploy — the upload
+        // replaces the script and all of its bindings.
+        final ours = st.workerDeployed &&
+            st.workerAccountId == accountId;
+        if (!ours && await api.scriptExists(accountId, st.workerScriptName)) {
+          if (!mounted) return;
+          final proceed = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: Text(s.isFa ? 'بازنویسی Worker؟' : 'Overwrite Worker?'),
+              content: Text(s.isFa
+                  ? 'یک Worker با نام «${st.workerScriptName}» روی این حساب وجود دارد. ادامه، اسکریپت و همهٔ اتصال‌های آن را جایگزین می‌کند.'
+                  : 'A Worker named "${st.workerScriptName}" already exists on this account. Continuing replaces its script and all of its bindings.'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(false),
+                  child: Text(s.cancel),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.of(ctx).pop(true),
+                  child: Text(s.isFa ? 'بازنویسی' : 'Overwrite'),
+                ),
+              ],
+            ),
+          );
+          if (proceed != true) {
+            if (mounted) {
+              setState(() {
+                _busy = false;
+                _status = '';
+              });
+            }
+            return;
+          }
+          if (!mounted) return;
+        }
         deployed = await api.deployWorker(
           accountId: accountId,
           scriptName: st.workerScriptName,

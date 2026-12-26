@@ -28,10 +28,12 @@ import androidx.core.app.NotificationCompat
  * Aether service) so Android never kills it mid-handshake. Only one engine
  * runs at a time — the Dart side guarantees Aether is stopped first.
  *
- * NOTE: this service is deliberately small: no split tunneling, no kill
- * switch of its own — Xray's own routing rules in the generated config
- * decide what goes through the tunnel, and the Dart side's kill switch
- * (which watches the VPN state) applies to both engines.
+ * NOTE: this service is deliberately small: no split tunneling. The
+ * kill switch (Phase 3.1) is honored here directly — a blocking TUN
+ * while the core runs, and on a fatal core-start failure the TUN stays
+ * up (packets die inside it) until the user disconnects, instead of
+ * closing the interface onto the raw line. There is no Dart-side
+ * Android kill switch; earlier comments claiming one were wrong.
  */
 class XrayVpnService : VpnService() {
 
@@ -41,6 +43,9 @@ class XrayVpnService : VpnService() {
     @Volatile
     private var config: String = ""
 
+    @Volatile
+    private var killSwitch: Boolean = true
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
@@ -49,6 +54,7 @@ class XrayVpnService : VpnService() {
             }
             ACTION_START, null -> {
                 config = intent?.getStringExtra(EXTRA_CONFIG) ?: ""
+                killSwitch = intent?.getBooleanExtra(EXTRA_KILL, true) != false
                 if (config.isBlank()) {
                     Log.w(TAG, "XrayVpnService started without a config")
                     stopSelf()
@@ -65,9 +71,14 @@ class XrayVpnService : VpnService() {
         val builder = Builder()
             .setSession("VoidrauVPN")
             .setMtu(1400)
-            .setBlocking(false)
+            .setBlocking(killSwitch)
             .addAddress("198.18.0.1", 30)
             .addRoute("0.0.0.0", 0)
+            // Phase 3.2: always capture IPv6 (ULA identity + ::/0) so
+            // dual-stack traffic cannot leak around the tunnel; Xray
+            // forwards or drops it inside the core (fail closed).
+            .addAddress("fc00::1", 126)
+            .addRoute("::", 0)
             .addDnsServer("1.1.1.1")
             .addDnsServer("1.0.0.1")
         try {
@@ -94,10 +105,17 @@ class XrayVpnService : VpnService() {
             stopSelf()
             return
         }
+        // Ownership of the detached fd moves back into a ParcelFileDescriptor
+        // so onDestroy can really close it (close() after detachFd() on the
+        // original is a no-op).
+        tun = ParcelFileDescriptor.fromFd(fd)
         if (!XrayCoreManager.startController(config, fd)) {
-            try {
-                descriptor.close()
-            } catch (_: Exception) {
+            if (killSwitch) {
+                // Fail closed: keep the blocking TUN and the foreground
+                // service; traffic dies inside the TUN until the user
+                // disconnects (ACTION_STOP) instead of leaking direct.
+                Log.e(TAG, "Xray core failed — kill switch keeps TUN blocking")
+                return
             }
             stopSelf()
             return
@@ -163,5 +181,6 @@ class XrayVpnService : VpnService() {
         const val ACTION_START = "pm.dnschanger.nimbus.XRAY_START"
         const val ACTION_STOP = "pm.dnschanger.nimbus.XRAY_STOP"
         const val EXTRA_CONFIG = "xrayConfig"
+        const val EXTRA_KILL = "killSwitch"
     }
 }

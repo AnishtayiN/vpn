@@ -114,6 +114,22 @@ class CoreFileSet {
   }
 
   static bool isCorePath(String path) => corePaths.contains(normalize(path));
+
+  /// Zip-slip guard (Phase 3.7): an archive entry may only name a
+  /// plain relative path inside the install dir. Rejects absolute
+  /// POSIX paths, Windows drive/UNC paths, backslash traversal and
+  /// any `..` segment — not just a leading `../`. Pure, for tests.
+  static bool isSafeArchivePath(String entryName) {
+    if (entryName.isEmpty || entryName.contains('\u0000')) return false;
+    final s = entryName.replaceAll('\\', '/');
+    if (s.startsWith('/')) return false; // absolute or UNC (//host/…)
+    if (RegExp(r'^[A-Za-z]:').hasMatch(s)) return false; // drive path
+    final segments = s.split('/');
+    if (segments.any((seg) => seg == '..')) return false;
+    // Nothing but dots/slashes names no file at all.
+    if (segments.every((seg) => seg.isEmpty || seg == '.')) return false;
+    return true;
+  }
 }
 
 /// The difference between the installed tree and an incoming zip,
@@ -204,6 +220,12 @@ class CoreUpdater {
 
   static String _hash(List<int> bytes) => sha256.convert(bytes).toString();
 
+  /// Stream-hash of one file (Phase 3.7): the install tree holds
+  /// multi-MB cores/geo data; reading each whole into RAM to hash it
+  /// is wasteful and, summed, can OOM a low-memory machine.
+  static Future<String> hashFile(File file) async =>
+      (await sha256.bind(file.openRead()).first).toString();
+
   /// Hashes every file under [dir] (normalized relative path → sha256).
   Future<Map<String, String>> _hashTree(Directory dir) async {
     final out = <String, String>{};
@@ -213,7 +235,7 @@ class CoreUpdater {
       final rel = CoreFileSet.normalize(p.relative(e.path, from: dir.path));
       // Our own update scratch files are never part of the install.
       if (rel.endsWith('.bak') || rel.endsWith('.new')) continue;
-      out[rel] = _hash(await e.readAsBytes());
+      out[rel] = await hashFile(e);
     }
     return out;
   }
@@ -234,12 +256,13 @@ class CoreUpdater {
       final incomingHashes = <String, String>{};
       for (final entry in archive.files) {
         if (!entry.isFile) continue;
-        final rel = CoreFileSet.normalize(entry.name);
-        // Zip-slip guard: nothing may land outside the install dir.
-        if (rel.startsWith('../') || rel.contains('/../')) {
+        // Zip-slip guard: nothing may land outside the install dir
+        // (absolute/drive/traversal entries rejected, Phase 3.7).
+        if (!CoreFileSet.isSafeArchivePath(entry.name)) {
           return CoreUpdateResult(CoreUpdateOutcome.failed,
               error: 'unsafe path in update zip: ${entry.name}');
         }
+        final rel = CoreFileSet.normalize(entry.name);
         final bytes = entry.content as List<int>;
         incomingBytes[rel] = bytes;
         incomingHashes[rel] = _hash(bytes);
@@ -281,7 +304,7 @@ class CoreUpdater {
           await target.parent.create(recursive: true);
           final staged = File('${target.path}.new');
           await staged.writeAsBytes(incomingBytes[rel]!, flush: true);
-          if (_hash(await staged.readAsBytes()) != incomingHashes[rel]) {
+          if (await hashFile(staged) != incomingHashes[rel]) {
             throw FileSystemException('hash mismatch staging $rel');
           }
           if (await target.exists()) {

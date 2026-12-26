@@ -17,7 +17,7 @@ import xray.Xray
  * GPLv3; this file is our own implementation).
  *
  * Contract with the Dart side (`lib/services/xray_engine.dart`):
- *   - `startXray {config, mode}` — mode is `vpn` (open a VpnService, hand
+ *   - `startXray {config, mode, killSwitch}` — mode is `vpn` (open a VpnService, hand
  *     Xray the TUN fd) or `proxy` (no TUN, SOCKS only).
  *   - `stopXray` — close the instance and the VpnService.
  *   - `xrayStatus` — `{"running": bool, "version": String, "available": bool,
@@ -110,7 +110,7 @@ object XrayCoreManager {
         }
     }
 
-    fun start(activity: Activity, config: String, mode: String, result: MethodChannel.Result) {
+    fun start(activity: Activity, config: String, mode: String, killSwitch: Boolean, result: MethodChannel.Result) {
         if (running) {
             result.success(null)
             return
@@ -146,6 +146,7 @@ object XrayCoreManager {
         val intent = Intent(ctx, XrayVpnService::class.java)
             .setAction(XrayVpnService.ACTION_START)
             .putExtra(XrayVpnService.EXTRA_CONFIG, config)
+            .putExtra(XrayVpnService.EXTRA_KILL, killSwitch)
         try {
             ctx.startForegroundService(intent)
         } catch (e: Exception) {

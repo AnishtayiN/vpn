@@ -51,8 +51,9 @@ class S {
       : 'MASQUE HTTP/2 ClientHello splitting';
   String get autoConnect => isFa ? 'اتصال هنگام شروع' : 'Connect at launch';
   String get killSwitch => isFa ? 'مسدودسازی هنگام خطا' : 'Fail closed';
-  String get killSwitchHelp =>
-      isFa ? 'قطع ترافیک تا بازیابی تونل' : 'Block traffic while recovering';
+  String get killSwitchHelp => isFa
+      ? 'هنگام خطای تونل ترافیک مسدود می‌ماند تا قطع یا اتصال دوباره (اندروید: تونل مسدودکننده؛ ویندوز: فایروال)'
+      : 'Traffic stays blocked on tunnel failure until disconnect or reconnect (Android: blocking TUN; Windows: firewall)';
   String get privateDns => isFa ? 'DNS خصوصی' : 'Private DNS';
   String get lanShare => isFa ? 'اشتراک در شبکه محلی' : 'Allow LAN clients';
   String get lanShareHelp => isFa

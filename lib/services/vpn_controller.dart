@@ -347,6 +347,9 @@ class VpnController extends ChangeNotifier {
     await _initWhatsNew(prefs);
     _events = engine.events().listen(_onEvent, onError: (_) {});
     if (Platform.isWindows) {
+      // Phase 3.7: a crash may have left xray.json (WARP private key /
+      // Worker UUID) on disk — delete it at startup.
+      unawaited(XrayEngine.deleteStaleWindowsConfig());
       _winLogs = WindowsEngine.instance.logs.listen((line) => _log(line));
       unawaited(_refreshWindowsFacts());
       // Self-heal: a run that ended hard (window closed, crash) cannot
@@ -1551,6 +1554,7 @@ class VpnController extends ChangeNotifier {
       await xray.start(
         config,
         vpnMode: settings.mode == ConnectionMode.vpn,
+        killSwitch: settings.killSwitch,
       );
       // Wait for the native core to report running (generous budget: the
       // first WARP handshake on a filtered network is the slow part).

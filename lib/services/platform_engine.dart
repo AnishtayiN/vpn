@@ -133,7 +133,9 @@ class PlatformEngine {
       return;
     }
     if (Platform.isWindows) {
-      await Process.start(path, const [], runInShell: true);
+      // Phase 3.7: never through a shell — a crafted update filename
+      // must not become a command line.
+      await Process.start(path, const [], runInShell: false);
     }
   }
 
@@ -555,20 +557,23 @@ class WindowsEngine {
 
   /// Upstream IPs the Xray core will dial that must bypass the TUN:
   /// the worker domain's addresses (Worker mode) and the WARP endpoint
-  /// IPs (WARP mode). Resolved with the system resolver at connect
-  /// time; Cloudflare anycast answers are stable per-PoP in practice.
+  /// IPs (WARP mode).
+  ///
+  /// Phase 3.7: the Worker domain is resolved over DoH (HTTPS to
+  /// 1.1.1.1/1.0.0.1), never the ISP resolver — a plain lookup leaks
+  /// the Worker hostname to the line and a poisoned answer would
+  /// bypass-route an attacker's IP (or miss the real one and loop the
+  /// core into its own TUN). Xray's own config already resolves via
+  /// the same DoH servers (see XrayConfigBuilder dns), so both sides
+  /// see the same anycast answers in practice. Periodic re-resolution
+  /// / pinning the IP into the outbound is deferred (see Phase 3
+  /// report): anycast drift is handled by reconnect, as before.
   Future<List<String>> _resolveBypassIps(VpnSettings settings) async {
     final ips = <String>{};
     if (settings.xrayMode == XrayMode.worker) {
       final domain = settings.workerDomain.trim();
       if (domain.isNotEmpty) {
-        try {
-          for (final a in await InternetAddress.lookup(domain)) {
-            if (a.type == InternetAddressType.IPv4) ips.add(a.address);
-          }
-        } catch (e) {
-          _logLine('xray worker resolve failed ($domain): $e');
-        }
+        ips.addAll(await _resolveViaDoh(domain));
       }
     }
     if (settings.xrayMode == XrayMode.warp) {
@@ -582,6 +587,71 @@ class WindowsEngine {
       _logLine('xray upstreams bypass the TUN: ${ips.join(', ')}');
     }
     return ips.toList();
+  }
+
+  /// A records for [domain] via DNS-over-HTTPS JSON API. Empty on any
+  /// failure (logged) — never falls back to the system resolver.
+  Future<List<String>> _resolveViaDoh(String domain) async {
+    for (final server in const ['1.1.1.1', '1.0.0.1']) {
+      try {
+        final client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 6);
+        try {
+          client.findProxy = (_) => 'DIRECT';
+          final uri = Uri.https(server, '/dns-query', {
+            'name': domain,
+            'type': 'A',
+          });
+          final request = await client
+              .getUrl(uri)
+              .timeout(const Duration(seconds: 6));
+          request.headers.set('accept', 'application/dns-json');
+          final response =
+              await request.close().timeout(const Duration(seconds: 6));
+          if (response.statusCode != 200) continue;
+          final body = await response
+              .transform(utf8.decoder)
+              .join()
+              .timeout(const Duration(seconds: 6));
+          final found = parseDohIpv4(body);
+          if (found.isNotEmpty) return found;
+        } finally {
+          client.close(force: true);
+        }
+      } catch (e) {
+        _logLine('xray worker DoH resolve via $server failed: $e');
+      }
+    }
+    _logLine('xray worker resolve failed ($domain): no DoH answer');
+    return const [];
+  }
+
+  /// IPv4 A records out of a DoH JSON answer. Only type-1 answers with
+  /// a dotted-quad value count; CNAMEs and garbage are ignored. Pure,
+  /// for unit tests.
+  static List<String> parseDohIpv4(String body) {
+    try {
+      final json = jsonDecode(body);
+      if (json is! Map) return const [];
+      final answers = json['Answer'];
+      if (answers is! List) return const [];
+      final out = <String>{};
+      for (final a in answers) {
+        if (a is! Map || a['type'] != 1) continue;
+        final data = '${a['data'] ?? ''}'.trim();
+        final parts = data.split('.');
+        if (parts.length == 4 &&
+            parts.every((o) {
+              final n = int.tryParse(o);
+              return n != null && n >= 0 && n <= 255;
+            })) {
+          out.add(data);
+        }
+      }
+      return out.toList();
+    } catch (_) {
+      return const [];
+    }
   }
 
   /// The capture half of a connect, shared by the Aether path ([start],
@@ -696,10 +766,15 @@ class WindowsEngine {
       _logLine('warning: could not clear the system proxy — WinINET apps '
           'may shortcut the TUN through a stale proxy');
     }
-    // Routes now point into the TUN, so capture no longer depends on the
-    // firewall block — and the egress probe below must not be filtered
-    // by it. Disengage; a gate failure re-engages before the fallback.
-    await _killSwitch.disengage();
+    // Phase 3.3: the kill-switch block stays engaged through the
+    // egress gate below. Disengaging here (the old behaviour) left up
+    // to ~26 s of probes during which a TUN that routes nowhere sent
+    // the whole machine direct while the UI said connected. The probe
+    // itself still runs: this app's own executable is on the block's
+    // allow list (see _killSwitchExePaths), so only the measurement
+    // and the core can leave; everything else stays blocked until the
+    // gate decides. Disengage happens after the gate (tunFail == null)
+    // or inside the proxy fallback.
 
     // Egress gate: an adapter that exists and a default route that is
     // installed are not the same thing as traffic that leaves through the
@@ -778,6 +853,12 @@ class WindowsEngine {
             egressState = decision.egressState;
         }
       }
+    }
+    if (tunFail == null) {
+      // Gate decided the tunnel captures (verified, unverified, or
+      // warn-only per remote config): the recovery block has done its
+      // job. The DNS check below runs unblocked, as before.
+      await _killSwitch.disengage();
     }
     // DNS check: the egress gate proves *routing* with IP literals that
     // need no DNS at all — so a tunnel whose DNS is dead still passed it
@@ -1105,7 +1186,14 @@ class WindowsEngine {
   /// Executables the kill switch lets through so the tunnel can
   /// re-dial while everything else is blocked: this install's cores
   /// (the same path-scoped list the orphan sweep uses).
-  List<String> _killSwitchExePaths() => _helperExePaths();
+  List<String> _killSwitchExePaths() => [
+        // This app itself: the egress-gate probe and licence checks run
+        // in-process and must be able to measure/re-dial while the block
+        // is held through verification (Phase 3.3). Every other app
+        // stays blocked.
+        Platform.resolvedExecutable,
+        ..._helperExePaths(),
+      ];
 
   /// Startup / recovery sweep for a kill-switch block left behind by a
   /// hard-killed run (see [WindowsKillSwitch.sweep]).
@@ -1366,21 +1454,21 @@ class WindowsEngine {
     }
   }
 
-  static final _ipRe = RegExp(r'\b(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\b');
-
-  /// The endpoint IP out of a core log line, or null when the line names
-  /// no usable upstream: loopback, the tunnel's own address and 0.0.0.0
-  /// are not upstreams, and a line that never mentions a peer/endpoint/
-  /// gateway carries no endpoint at all. Pure, so the bypass set it feeds
-  /// is unit-testable without a running core.
+  /// The endpoint IP out of a core log line, or null. Phase 3.4: only
+  /// the core's structured `AETHER_ENDPOINT=<ip>[:port]` line counts.
+  /// The old heuristic (any line mentioning peer/endpoint/gateway/
+  /// connected/using plus a dotted quad) let remote-influenced strings
+  /// — Tor relay banners, Psiphon server entries — install physical
+  /// /32 bypass routes for attacker-chosen IPs. Configured endpoints
+  /// (settings.endpoint, WARP endpoints, the resolved Worker domain)
+  /// are added separately in [_bypassUpstreams]/[_resolveBypassIps];
+  /// nothing else may create a bypass. Pure, for unit tests.
   static String? extractEndpointIp(String line) {
-    if (!RegExp(r'peer|endpoint|gateway|connected|using', caseSensitive: false)
-        .hasMatch(line)) {
-      return null;
-    }
-    final m = _ipRe.firstMatch(line);
+    final m = RegExp(r'AETHER_ENDPOINT=(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?')
+        .firstMatch(line);
     if (m == null) return null;
     final ip = m.group(1)!;
+    if (ip.split('.').any((o) => int.parse(o) > 255)) return null;
     if (ip.startsWith('127.') || ip.startsWith('198.18.') || ip == '0.0.0.0') {
       return null;
     }
@@ -2079,9 +2167,25 @@ class WindowsEngine {
           'route', ['add', ip, 'mask', '255.255.255.255', gw]);
     }
     _rangeRoutes.clear();
-    for (final row in warpRanges) {
-      await Process.run('route', ['add', row[0], 'mask', row[1], gw]);
-      _rangeRoutes.add(row[0]);
+    // Phase 3.4 narrowing: the broad WARP candidate ranges exist only
+    // because the Aether core scans MASQUE/WireGuard gateways inside
+    // them and may re-dial a different address after the TUN is up.
+    // They are therefore installed only for those protocols and only
+    // when no exact endpoint is configured (a configured endpoint
+    // already got its /32 above). Xray Worker/WARP upstreams are exact
+    // IPs from _resolveBypassIps, and Psiphon/Tor hops never dial
+    // these ranges — bypassing them there only leaked unrelated
+    // Cloudflare-hosted traffic direct.
+    final warpFamily = settings.protocol == Protocol.masque ||
+        settings.protocol == Protocol.wg ||
+        settings.protocol == Protocol.gool ||
+        settings.protocol == Protocol.mim ||
+        settings.protocol == Protocol.smart;
+    if (warpFamily && custom.isEmpty && _extraBypassIps.isEmpty) {
+      for (final row in warpRanges) {
+        await Process.run('route', ['add', row[0], 'mask', row[1], gw]);
+        _rangeRoutes.add(row[0]);
+      }
     }
     _bypassRoutesInstalled = true;
     return true;
