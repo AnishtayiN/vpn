@@ -16,45 +16,55 @@ import 'package:voidrauvpn/services/platform_engine.dart';
 /// egress_check_test.dart).
 void main() {
   group('WindowsEngine.extractEndpointIp', () {
-    test('pulls the peer IP out of a core log line', () {
+    test('pulls the IP out of the structured AETHER_ENDPOINT line', () {
       expect(
-        WindowsEngine.extractEndpointIp(
-            'peer 203.0.113.5:443 connected, identity ready'),
+        WindowsEngine.extractEndpointIp('AETHER_ENDPOINT=203.0.113.5:443'),
         '203.0.113.5',
       );
       expect(
-        WindowsEngine.extractEndpointIp('gateway 192.168.1.1 found'),
-        '192.168.1.1',
-      );
-      expect(
-        WindowsEngine.extractEndpointIp('using endpoint 8.8.8.8:53'),
-        '8.8.8.8',
+        WindowsEngine.extractEndpointIp('[core] AETHER_ENDPOINT=192.0.2.9'),
+        '192.0.2.9',
       );
     });
 
-    test('a line with no peer/endpoint/gateway keyword yields null', () {
+    test('generic log heuristics never yield a bypass endpoint (3.4)', () {
+      // Remote-influenced lines: Tor/Psiphon banners, gateway chatter.
       expect(
-        WindowsEngine.extractEndpointIp('error: dial 1.2.3.4 failed'),
+        WindowsEngine.extractEndpointIp(
+            'peer 203.0.113.5:443 connected, identity ready'),
         isNull,
       );
       expect(
-        WindowsEngine.extractEndpointIp('scan complete, no peers yet'),
+        WindowsEngine.extractEndpointIp('gateway 192.168.1.1 found'),
+        isNull,
+      );
+      expect(
+        WindowsEngine.extractEndpointIp('using endpoint 8.8.8.8:53'),
+        isNull,
+      );
+      expect(
+        WindowsEngine.extractEndpointIp('connected to relay 198.51.100.7'),
         isNull,
       );
       expect(WindowsEngine.extractEndpointIp(''), isNull);
     });
 
-    test('loopback, the tunnel range and 0.0.0.0 are never upstreams', () {
+    test('loopback, the tunnel range, 0.0.0.0 and bad octets are rejected',
+        () {
       expect(
-        WindowsEngine.extractEndpointIp('connected to 127.0.0.1:1819'),
+        WindowsEngine.extractEndpointIp('AETHER_ENDPOINT=127.0.0.1:1819'),
         isNull,
       );
       expect(
-        WindowsEngine.extractEndpointIp('peer 198.18.0.5 connected'),
+        WindowsEngine.extractEndpointIp('AETHER_ENDPOINT=198.18.0.5'),
         isNull,
       );
       expect(
-        WindowsEngine.extractEndpointIp('endpoint 0.0.0.0 selected'),
+        WindowsEngine.extractEndpointIp('AETHER_ENDPOINT=0.0.0.0'),
+        isNull,
+      );
+      expect(
+        WindowsEngine.extractEndpointIp('AETHER_ENDPOINT=999.1.1.1'),
         isNull,
       );
     });

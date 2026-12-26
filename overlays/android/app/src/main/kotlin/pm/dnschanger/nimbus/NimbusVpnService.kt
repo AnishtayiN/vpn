@@ -65,6 +65,10 @@ class NimbusVpnService : VpnService() {
     @Volatile private var devicePort: Int = 1819
     @Volatile private var tunMtu: Int = 1400
     @Volatile private var bridgeStarted: Boolean = false
+    // Phase 3.1: the user's fail-closed setting. Read from every start
+    // intent (and persisted for tile/boot restarts); default on.
+    @Volatile private var killSwitch: Boolean = true
+    @Volatile private var vpnMode: Boolean = true
     @Volatile private var h3GatewayUnavailable: Boolean = false
     @Volatile private var lastCoreError: String = ""
     private val lanProxy = LanProxyServer()
@@ -138,6 +142,8 @@ class NimbusVpnService : VpnService() {
                 extras?.getString(EXTRA_PROTOCOL) ?: "masque")
             val transport = value(env, "AETHER_MASQUE_HTTP2", if ("h2" == extras?.getString(EXTRA_TRANSPORT)) "1" else "0")
             val mode = extras?.getString(EXTRA_MODE) ?: "vpn"
+            vpnMode = mode == "vpn"
+            killSwitch = extras?.getBoolean(EXTRA_KILL, true) != false
             val dns = extras?.getBoolean(EXTRA_DNS, true) != false
             val splitMode = extras?.getString(EXTRA_SPLIT_MODE) ?: "off"
             val splitApps = extras?.getStringArrayList(EXTRA_SPLIT_APPS) ?: arrayListOf()
@@ -286,8 +292,38 @@ class NimbusVpnService : VpnService() {
         }
     }
 
-    /** Failure teardown from inside the start pipeline: reports the error. */
+    /**
+     * Failure teardown from inside the start pipeline: reports the error.
+     *
+     * Phase 3.1 fail-closed: with the kill switch on and a TUN already
+     * established, a fatal failure keeps the (blocking) TUN up and the
+     * service in the foreground instead of closing the interface and
+     * dropping the device onto the raw line. The dead core/bridge means
+     * packets die inside the TUN. The block ends only on an explicit
+     * user stop (ACTION_STOP) or the next start, which tears this TUN
+     * down before re-establishing. `running` stays true so the status
+     * poll reports the error phase, not a clean disconnect.
+     */
     private fun stopTunnelQuietFail(session: Long) {
+        if (killSwitch && vpnMode && tun != null) {
+            stopCoreOnly()
+            try {
+                lanProxy.stop()
+            } catch (_: Throwable) {
+            }
+            if (lastCoreError.isNotEmpty()) {
+                emit("status", "error", lastCoreError)
+            }
+            publishPhase("error", lastCoreError)
+            sendLog("kill switch: tunnel failed — traffic stays blocked " +
+                "until you disconnect or reconnect")
+            try {
+                startForegroundCompat("Blocked — kill switch")
+            } catch (_: Throwable) {
+            }
+            publishChrome()
+            return
+        }
         running.set(false)
         teardownQuiet()
         if (lastCoreError.isNotEmpty()) {
@@ -460,20 +496,20 @@ class NimbusVpnService : VpnService() {
                     if (lower.contains("validated") || lower.contains("passed handshake")) {
                         publishPhase("securing", "Gateway verified")
                     }
-                    if (lower.contains("peer") ||
-                        lower.contains("endpoint") ||
-                        lower.contains("using")
-                    ) {
-                        Regex("""(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?""")
-                            .find(text)?.groupValues?.get(1)?.let { ip ->
-                                if (!ip.startsWith("127.") &&
-                                    !ip.startsWith("198.18.") &&
-                                    ip != "0.0.0.0"
-                                ) {
-                                    endpoint = ip
-                                }
+                    // Phase 3.4: only the core's structured endpoint line
+                    // names the upstream. A generic peer/endpoint/using
+                    // heuristic lets remote-influenced log text (Tor
+                    // relays, Psiphon entries) pose as our endpoint.
+                    Regex("""AETHER_ENDPOINT=(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?""")
+                        .find(text)?.groupValues?.get(1)?.let { ip ->
+                            if (!ip.startsWith("127.") &&
+                                !ip.startsWith("198.18.") &&
+                                ip != "0.0.0.0" &&
+                                ip.split(".").all { (it.toIntOrNull() ?: 256) <= 255 }
+                            ) {
+                                endpoint = ip
                             }
-                    }
+                        }
                 }
             }
         } catch (e: Exception) {
@@ -633,15 +669,19 @@ class NimbusVpnService : VpnService() {
         val builder = Builder()
             .setSession("VoidrauVPN")
             .setMtu(tunMtu)
-            // setBlocking(false): the old build passed the kill-switch flag
-            // here; blocking while the VPN recloses during core restarts is
-            // what wedged apps instead of failing over.
-            .setBlocking(false)
+            // Phase 3.1: honor the kill switch. Blocking mode makes
+            // writes to the TUN wait instead of erroring while the core
+            // restarts, so apps stall inside the tunnel instead of
+            // failing over to the raw line.
+            .setBlocking(killSwitch)
             .addAddress("198.18.0.1", 30)
-        if (ipv6) {
-            builder.addAddress("fc00::1", 126)
-            builder.addRoute("::", 0)
-        }
+        // Phase 3.2: always capture IPv6, even when the user did not ask
+        // for IPv6 forwarding. Without ::/0, dual-stack traffic (incl.
+        // v6 DNS) bypasses the tunnel entirely; with it, v6 enters the
+        // bridge and is forwarded or dropped there (fail closed),
+        // mirroring iOS. The ULA address is the TUN's own v6 identity.
+        builder.addAddress("fc00::1", 126)
+        builder.addRoute("::", 0)
         if (bypassLan) {
             addPublicRoutes(builder)
         } else {
@@ -718,7 +758,9 @@ class NimbusVpnService : VpnService() {
             emit("status", "error", lastCoreError)
             return false
         }
-        val config = writeHevConfig(ipv6, useMapDns, env)
+        // HEV always gets the v6 identity to match the ::/0 capture
+        // above (Phase 3.2), whatever the forwarding toggle says.
+        val config = writeHevConfig(true, useMapDns, env)
         val started = try {
             TProxyService.TProxyStartService(config.absolutePath, descriptor.fd)
         } catch (e: UnsatisfiedLinkError) {
@@ -1197,7 +1239,7 @@ class NimbusVpnService : VpnService() {
         return b
     }
 
-    private fun startForegroundCompat() {
+    private fun startForegroundCompat(text: String = "Protected") {
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(
@@ -1216,7 +1258,7 @@ class NimbusVpnService : VpnService() {
         )
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL)
             .setContentTitle("VoidrauVPN")
-            .setContentText("Protected")
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(pi)
             .addAction(0, "Disconnect", stop)

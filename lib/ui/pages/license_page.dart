@@ -75,8 +75,8 @@ class _LicensePageState extends State<VoidrauLicensePage> {
             SnackBar(
               content: Text(
                 s.isFa
-                    ? 'کد لایسنس جای‌گذاری شد: $extracted'
-                    : 'License key pasted: $extracted',
+                    ? 'کد لایسنس جای‌گذاری شد: ${LicenseService.maskKey(extracted)}'
+                    : 'License key pasted: ${LicenseService.maskKey(extracted)}',
               ),
               duration: const Duration(seconds: 2),
             ),
@@ -457,7 +457,7 @@ class _LicensePageState extends State<VoidrauLicensePage> {
                                 color: VoidrauTheme.mutedOf(context)),
                             const SizedBox(width: 8),
                             Text(
-                              lic.key!,
+                              LicenseService.maskKey(lic.key),
                               style: const TextStyle(
                                 fontFamily: 'Consolas',
                                 fontWeight: FontWeight.w700,
@@ -546,7 +546,7 @@ class _LicensePageState extends State<VoidrauLicensePage> {
             fontWeight: FontWeight.w600,
           ),
           decoration: InputDecoration(
-            hintText: 'VDRV-XXXX-XXXX-XXXX',
+            hintText: 'VDRV-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX',
             border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
             contentPadding:
                 const EdgeInsets.symmetric(horizontal: 12, vertical: 12),

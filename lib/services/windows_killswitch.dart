@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -47,7 +48,15 @@ class KillSwitchPlan {
 
   static String allowRuleName(int index) => '$rulePrefix-Allow-$index';
   static const String loopbackRuleName = '$rulePrefix-Allow-Loopback';
+  static const String loopback6RuleName = '$rulePrefix-Allow-Loopback6';
   static const String dhcpRuleName = '$rulePrefix-Allow-DHCP';
+
+  /// Firewall profile names in netsh spelling, in display order.
+  static const List<String> profileNames = [
+    'domainprofile',
+    'privateprofile',
+    'publicprofile',
+  ];
 
   /// Commands that engage the block: allow rules first (so the core is
   /// never locked out mid-engage), then the default policy flip.
@@ -66,6 +75,15 @@ class KillSwitchPlan {
         'name=$loopbackRuleName',
         'dir=out', 'action=allow',
         'remoteip=127.0.0.1',
+        'enable=yes', 'profile=any',
+      ],
+      [
+        // Phase 3.3: IPv6 loopback too — local services and the SOCKS
+        // listener's v6 side must survive the block like 127.0.0.1 does.
+        'advfirewall', 'firewall', 'add', 'rule',
+        'name=$loopback6RuleName',
+        'dir=out', 'action=allow',
+        'remoteip=::1',
         'enable=yes', 'profile=any',
       ],
       [
@@ -92,8 +110,56 @@ class KillSwitchPlan {
       for (var i = 0; i < ruleCount; i++)
         ['advfirewall', 'firewall', 'delete', 'rule', 'name=${allowRuleName(i)}'],
       ['advfirewall', 'firewall', 'delete', 'rule', 'name=$loopbackRuleName'],
+      ['advfirewall', 'firewall', 'delete', 'rule', 'name=$loopback6RuleName'],
       ['advfirewall', 'firewall', 'delete', 'rule', 'name=$dhcpRuleName'],
     ];
+  }
+
+  /// Disengage restoring each profile's own snapshotted policy
+  /// (Phase 3.3): Domain/Private/Public may legitimately differ, and
+  /// collapsing them to the first one read rewrites the user's
+  /// firewall. Profiles missing from [policies] keep [fallback].
+  static List<List<String>> disengageCommandsForPolicies({
+    required Map<String, String> policies,
+    required int ruleCount,
+    String fallback = defaultPolicy,
+  }) {
+    return [
+      for (final profile in profileNames)
+        [
+          'advfirewall', 'set', profile, 'firewallpolicy',
+          policies[profile] ?? fallback,
+        ],
+      for (var i = 0; i < ruleCount; i++)
+        ['advfirewall', 'firewall', 'delete', 'rule', 'name=${allowRuleName(i)}'],
+      ['advfirewall', 'firewall', 'delete', 'rule', 'name=$loopbackRuleName'],
+      ['advfirewall', 'firewall', 'delete', 'rule', 'name=$loopback6RuleName'],
+      ['advfirewall', 'firewall', 'delete', 'rule', 'name=$dhcpRuleName'],
+    ];
+  }
+
+  /// Per-profile policies from `netsh advfirewall show allprofiles`
+  /// output: section headers ("Domain Profile Settings:" …) name the
+  /// profile, the policy tokens name the policy. Headers are matched
+  /// in English; on a localized Windows where they do not match, the
+  /// map is empty and the caller falls back to the single-policy
+  /// snapshot — never a guess. Pure, for unit tests.
+  static Map<String, String> parseFirewallPolicies(String showOutput) {
+    final out = <String, String>{};
+    String? current;
+    for (final line in showOutput.split(RegExp(r'\r?\n'))) {
+      final lower = line.toLowerCase();
+      if (lower.contains('domain profile')) {
+        current = 'domainprofile';
+      } else if (lower.contains('private profile')) {
+        current = 'privateprofile';
+      } else if (lower.contains('public profile')) {
+        current = 'publicprofile';
+      }
+      final policy = parseFirewallPolicy(line);
+      if (policy != null && current != null) out[current] = policy;
+    }
+    return out;
   }
 
   /// Extracts the current firewall policy from `netsh advfirewall show
@@ -133,6 +199,19 @@ class WindowsKillSwitch {
   bool _engaged = false;
   int _ruleCount = 0;
 
+  /// Phase 3.3: engage/disengage/sweep are serialized on one chain.
+  /// A core-death engage racing a reconnect disengage (or two engages
+  /// from two exit handlers) must never interleave netsh commands —
+  /// the loser of that race used to leave the policy flipped with the
+  /// rules deleted, or restored while still meant to block.
+  Future<void> _chain = Future<void>.value();
+
+  Future<T> _serialized<T>(Future<T> Function() op) {
+    final result = _chain.then((_) => op());
+    _chain = result.then((_) {}, onError: (_) {});
+    return result;
+  }
+
   bool get engaged => _engaged;
 
   String get _snapshotPath => p.join(stateDir, 'killswitch.policy');
@@ -154,6 +233,12 @@ class WindowsKillSwitch {
     return KillSwitchPlan.parseFirewallPolicy('${r.stdout}');
   }
 
+  Future<Map<String, String>> _currentPolicies() async {
+    final r = await _netsh(['advfirewall', 'show', 'allprofiles']);
+    if (r == null || r.exitCode != 0) return const {};
+    return KillSwitchPlan.parseFirewallPolicies('${r.stdout}');
+  }
+
   /// Engages the block. Returns true only when every allow rule landed
   /// *and* the blocking policy is verified in place (read back, like the
   /// system-proxy writes — a silently failed netsh must never be
@@ -161,14 +246,24 @@ class WindowsKillSwitch {
   /// executables allowed to re-dial. A failed allow rule fails engage()
   /// outright: flipping the policy without it would lock the core out
   /// while blocked, so the rules that did land are removed again.
-  Future<bool> engage(List<String> exePaths) async {
+  Future<bool> engage(List<String> exePaths) =>
+      _serialized(() => _engage(exePaths));
+
+  Future<bool> _engage(List<String> exePaths) async {
     if (_engaged) return true;
     final before = await _currentPolicy();
+    final beforePolicies = await _currentPolicies();
     // Snapshot first: if the process dies between the flip and the
     // restore, the next launch's sweep needs the original policy.
+    // Per-profile JSON when all three profiles parsed (Phase 3.3);
+    // the legacy single-policy text otherwise (older snapshots and
+    // localized netsh output still restore).
     try {
-      await File(_snapshotPath)
-          .writeAsString(before ?? KillSwitchPlan.defaultPolicy);
+      await File(_snapshotPath).writeAsString(
+        beforePolicies.length == KillSwitchPlan.profileNames.length
+            ? jsonEncode(beforePolicies)
+            : (before ?? KillSwitchPlan.defaultPolicy),
+      );
     } catch (e) {
       _log('kill switch: cannot snapshot firewall policy: $e');
       return false;
@@ -220,15 +315,33 @@ class WindowsKillSwitch {
   /// Disengages: restore the snapshotted policy, delete our rules,
   /// remove the snapshot. Safe to call when not engaged (a leftover
   /// snapshot from a crashed run is still honoured — that is the sweep).
-  Future<void> disengage() async {
+  Future<void> disengage() => _serialized(_disengage);
+
+  Future<void> _disengage() async {
     String restore = KillSwitchPlan.defaultPolicy;
+    Map<String, String> restorePolicies = const {};
     var hadSnapshot = false;
     try {
       final f = File(_snapshotPath);
       if (await f.exists()) {
         hadSnapshot = true;
         final saved = (await f.readAsString()).trim();
-        if (KillSwitchPlan.parseFirewallPolicy(saved) != null ||
+        if (saved.startsWith('{')) {
+          // Per-profile snapshot (Phase 3.3). Only known profiles with
+          // well-formed policies are honoured.
+          try {
+            final decoded = jsonDecode(saved);
+            if (decoded is Map) {
+              restorePolicies = {
+                for (final e in decoded.entries)
+                  if (KillSwitchPlan.profileNames.contains('${e.key}') &&
+                      KillSwitchPlan.parseFirewallPolicy('${e.value}') !=
+                          null)
+                    '${e.key}': '${e.value}',
+              };
+            }
+          } catch (_) {}
+        } else if (KillSwitchPlan.parseFirewallPolicy(saved) != null ||
             saved == KillSwitchPlan.defaultPolicy ||
             saved == KillSwitchPlan.blockPolicy) {
           restore = saved;
@@ -241,8 +354,12 @@ class WindowsKillSwitch {
     // delete a generous range — deleting a rule that does not exist is
     // a harmless netsh error.
     final count = _ruleCount > 0 ? _ruleCount : 8;
-    for (final cmd in KillSwitchPlan.disengageCommands(
-        restorePolicy: restore, ruleCount: count)) {
+    final commands = restorePolicies.isNotEmpty
+        ? KillSwitchPlan.disengageCommandsForPolicies(
+            policies: restorePolicies, ruleCount: count, fallback: restore)
+        : KillSwitchPlan.disengageCommands(
+            restorePolicy: restore, ruleCount: count);
+    for (final cmd in commands) {
       await _netsh(cmd);
     }
     try {
@@ -250,7 +367,8 @@ class WindowsKillSwitch {
     } catch (_) {}
     _engaged = false;
     _ruleCount = 0;
-    _log('kill switch disengaged — firewall policy restored ($restore)');
+    _log('kill switch disengaged — firewall policy restored '
+        '(${restorePolicies.isNotEmpty ? restorePolicies : restore})');
   }
 
   /// Startup / recovery sweep: a previous run that was hard-killed while

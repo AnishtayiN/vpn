@@ -76,19 +76,26 @@ class CloudflareApi {
         ),
       );
 
-  /// Token creation page with the permissions pre-selected (Workers Scripts:
-  /// Edit, Pages: Edit, DNS: Edit, User Details: Read).
+  /// Pinned, tested Workers compatibility date (Phase 3.5). Never
+  /// "today": an untested future runtime must not change the deployed
+  /// Worker's behaviour under the user. Bump deliberately, with the
+  /// worker re-tested.
+  static const compatibilityDate = '2025-06-01';
+
+  /// Token creation page with the minimal permissions pre-selected
+  /// (Phase 3.5): Workers Scripts: Edit + User Details: Read — exactly
+  /// what deploy needs. No Pages, no DNS, no zone scope: a leaked
+  /// token must not be able to rewrite the user's DNS. The account
+  /// scope stays '*' because the account is only picked after the
+  /// token exists; Cloudflare's page lets the user narrow it there.
   static String tokenCreationUrl() {
     final permissions = jsonEncode([
       {'key': 'workers_scripts', 'type': 'edit'},
-      {'key': 'page', 'type': 'edit'},
-      {'key': 'dns', 'type': 'edit'},
       {'key': 'user_details', 'type': 'read'},
     ]);
     return Uri.https('dash.cloudflare.com', '/profile/api-tokens', {
       'permissionGroupKeys': permissions,
       'accountId': '*',
-      'zoneId': 'all',
       'name': 'VoidrauVPN',
     }).toString();
   }
@@ -153,10 +160,11 @@ class CloudflareApi {
       request.headers['Content-Type'] = contentType ?? 'text/plain';
       request.body = body;
     }
+    // One timeout for the whole request + body read (Phase 3.5): a
+    // stalled body must not hang past the send timeout.
     return _decode(
-      await http.Response.fromStream(
-        await _client.send(request).timeout(const Duration(seconds: 30)),
-      ),
+      await http.Response.fromStream(await _client.send(request))
+          .timeout(const Duration(seconds: 30)),
     );
   }
 
@@ -169,9 +177,8 @@ class CloudflareApi {
       ..headers.addAll(_auth);
     build(request);
     return _decode(
-      await http.Response.fromStream(
-        await _client.send(request).timeout(const Duration(seconds: 90)),
-      ),
+      await http.Response.fromStream(await _client.send(request))
+          .timeout(const Duration(seconds: 90)),
     );
   }
 
@@ -255,7 +262,7 @@ class CloudflareApi {
     final script = await rootBundle.loadString(workerAsset);
     final metadata = {
       'main_module': 'worker.js',
-      'compatibility_date': _currentCompatibilityDate(),
+      'compatibility_date': compatibilityDate,
       'bindings': [
         {'type': 'secret_text', 'name': envVar, 'text': env},
       ],
@@ -282,6 +289,27 @@ class CloudflareApi {
           );
       },
     );
+  }
+
+  /// True when a Worker script of this name already exists on the
+  /// account. Deploying over it replaces the script and every binding
+  /// (Phase 3.5), so the wizard warns first when this is not our own
+  /// previous deploy. A 404-shaped API error means "does not exist";
+  /// any other failure is rethrown so the caller decides.
+  Future<bool> scriptExists(String accountId, String scriptName) async {
+    try {
+      await _send('GET', '/accounts/$accountId/workers/scripts/$scriptName');
+      return true;
+    } on CloudflareException catch (e) {
+      final m = e.message.toLowerCase();
+      if (m.contains('404') ||
+          m.contains('not found') ||
+          m.contains('10007') ||
+          m.contains('10090')) {
+        return false;
+      }
+      rethrow;
+    }
   }
 
   Future<void> enableWorkersDev(String accountId, String scriptName) =>
@@ -371,10 +399,4 @@ class CloudflareApi {
         .join();
   }
 
-  static String _currentCompatibilityDate() {
-    final now = DateTime.now().toUtc();
-    final m = now.month.toString().padLeft(2, '0');
-    final d = now.day.toString().padLeft(2, '0');
-    return '${now.year}-$m-$d';
-  }
 }

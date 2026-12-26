@@ -40,12 +40,16 @@
 //   • /id               → show numeric telegram ID
 //
 // HTTP API (used by the app):
-//   GET  /api/license?key=...[&deviceId=...&deviceName=...&platform=...&appVersion=...]
+//   POST /api/license {key, deviceId?, deviceName?, platform?, appVersion?}
 //        → { ok, plan, expiresAt, serverTime, remainingSeconds, isPaid,
 //            maxUsers, activeSessions, sessionId, sessions }
 //        → 409 { ok:false, error:'session-limit', maxUsers, activeCount, sessions }
 //          when the licence is at its device limit and this device is new
-//   GET  /api/status?key=...[&deviceId=...]
+//        Phase 3.6: the key travels in the POST body (or an
+//        Authorization: Bearer / X-License-Key header), never a URL
+//        query string. The legacy GET ?key= form is still accepted
+//        (deprecated) so older builds keep working for one release.
+//   POST /api/status {key, deviceId?}  (legacy GET likewise deprecated)
 //        → same shape as /license + sessionActive (this device's session
 //          still exists) when deviceId is given
 //   POST /api/sessions/revoke     { key, sessionId, deviceId } → { ok, sessions }
@@ -1470,7 +1474,23 @@ async function handleHttp(request, env, ctx) {
   if (url.pathname === '/api/license' || url.pathname === '/api/status') {
     const ip = request.headers.get('cf-connecting-ip') || 'x';
     if (rateLimited('lic-ip:' + ip, 120, 60)) return tooMany();
-    const key = normalizeKey(url.searchParams.get('key'));
+    // Phase 3.6: key + device fields from the POST JSON body (or the
+    // Authorization / X-License-Key header). Legacy GET query params
+    // are still read as a deprecated fallback for older builds.
+    let licBody = {};
+    if (request.method === 'POST') {
+      licBody = await request.json().catch(() => ({}));
+      if (!licBody || typeof licBody !== 'object') licBody = {};
+    }
+    const licParam = (name) => {
+      const v = licBody[name];
+      if (v != null && String(v).trim() !== '') return String(v);
+      return url.searchParams.get(name) || '';
+    };
+    const authHeader = request.headers.get('authorization') || '';
+    const headerKey = request.headers.get('x-license-key') ||
+      (authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7) : '');
+    const key = normalizeKey(licBody.key || headerKey || url.searchParams.get('key'));
     if (key && rateLimited('lic-key:' + key, 240, 60)) return tooMany();
     if (!key) return json({ ok: false, error: 'missing-key' }, 400);
     const lic = await getLic(env, key);
@@ -1485,7 +1505,7 @@ async function handleHttp(request, env, ctx) {
       return json({ ok: false, error: 'expired', expiresAt: lic.expiresAt, serverTime: now }, 410);
     }
     const isLicense = url.pathname === '/api/license';
-    const deviceId = (url.searchParams.get('deviceId') || '').trim();
+    const deviceId = licParam('deviceId').trim();
     // 1.6: reject the reserved legacy seat name and unbounded ids.
     if (deviceId && (deviceId === 'legacy' || !/^[A-Za-z0-9_-]{8,64}$/.test(deviceId))) {
       return json({ ok: false, error: 'bad-device' }, 400);
@@ -1515,9 +1535,9 @@ async function handleHttp(request, env, ctx) {
     }
     const info = {
       deviceId,
-      name: (url.searchParams.get('deviceName') || '').trim().slice(0, 64),
-      platform: normalizePlatform(url.searchParams.get('platform')),
-      appVersion: (url.searchParams.get('appVersion') || '').trim().slice(0, 32),
+      name: licParam('deviceName').trim().slice(0, 64),
+      platform: normalizePlatform(licParam('platform')),
+      appVersion: licParam('appVersion').trim().slice(0, 32),
     };
     if (!isLicense) {
       // /api/status: read-only touch — report whether THIS device's

@@ -29,9 +29,10 @@ void main() {
           contains('name=${KillSwitchPlan.allowRuleName(1)}'));
     });
 
-    test('loopback and DHCP are allowed through the block', () {
+    test('loopback (v4 and v6) and DHCP are allowed through the block', () {
       expect(
           cmds.any((c) => c.contains('remoteip=127.0.0.1')), isTrue);
+      expect(cmds.any((c) => c.contains('remoteip=::1')), isTrue);
       expect(cmds.any((c) => c.contains('protocol=UDP')), isTrue);
     });
 
@@ -59,8 +60,8 @@ void main() {
         'blockinbound,allowoutbound',
       ]);
       final deletes = cmds.where((c) => c.contains('delete')).toList();
-      // 2 per-exe rules + loopback + DHCP.
-      expect(deletes.length, 4);
+      // 2 per-exe rules + loopback v4 + loopback v6 + DHCP.
+      expect(deletes.length, 5);
       for (final d in deletes) {
         expect(d.any((a) => a.startsWith('name=${KillSwitchPlan.rulePrefix}')),
             isTrue);

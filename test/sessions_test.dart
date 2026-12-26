@@ -157,10 +157,15 @@ void main() {
     test('409 keeps a structured limit error instead of a plain string', () async {
       final client = MockClient((request) async {
         expect(request.url.path, '/api/license');
-        expect(request.url.queryParameters['deviceId'], 'dev-test-123');
-        expect(request.url.queryParameters['deviceName'], isNotEmpty);
-        expect(request.url.queryParameters['platform'], isNotEmpty);
-        expect(request.url.queryParameters['appVersion'], isNotEmpty);
+        // Phase 3.6: key + device fields in the POST body, never the URL.
+        expect(request.method, 'POST');
+        expect(request.url.queryParameters, isEmpty);
+        final sent = jsonDecode(request.body) as Map<String, dynamic>;
+        expect(sent['key'], key);
+        expect(sent['deviceId'], 'dev-test-123');
+        expect(sent['deviceName'], isNotEmpty);
+        expect(sent['platform'], isNotEmpty);
+        expect(sent['appVersion'], isNotEmpty);
         return http.Response(
           jsonEncode({
             'ok': false,

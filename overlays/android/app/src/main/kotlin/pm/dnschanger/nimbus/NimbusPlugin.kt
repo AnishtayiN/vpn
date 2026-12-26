@@ -108,8 +108,14 @@ object NimbusPlugin {
                     val path = (call.arguments as? Map<*, *>)?.get("path")?.toString()
                     if (path.isNullOrBlank()) {
                         result.error("path", "missing apk path", null)
+                    } else if (!verifyApkSigner(activity, path)) {
+                        // Phase 3.7: never hand an APK to the installer
+                        // unless its signer is ours — verified here, at
+                        // the last step, not only earlier in the flow.
+                        result.error("signer", "APK signer does not match this app", null)
+                    } else if (!installApk(activity, path)) {
+                        result.error("path", "APK path is outside the updates directory", null)
                     } else {
-                        installApk(activity, path)
                         result.success(true)
                     }
                 }
@@ -138,7 +144,7 @@ object NimbusPlugin {
                     val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any>()
                     val config = "${args["config"] ?: ""}"
                     val mode = "${args["mode"] ?: "vpn"}"
-                    XrayCoreManager.start(activity, config, mode, result)
+                    XrayCoreManager.start(activity, config, mode, args["killSwitch"] != false, result)
                 }
                 "stopXray" -> {
                     XrayCoreManager.stop(activity)
@@ -184,8 +190,16 @@ object NimbusPlugin {
         activity.startActivityForResult(intent, 24)
     }
 
-    private fun installApk(activity: Activity, path: String) {
+    private fun installApk(activity: Activity, path: String): Boolean {
         val file = File(path)
+        // Phase 3.7: only files under our updates/ cache dirs may be
+        // shared through the FileProvider (mirrors file_paths.xml).
+        val canonical = file.canonicalPath
+        val roots = listOfNotNull(
+            File(activity.cacheDir, "updates"),
+            activity.externalCacheDir?.let { File(it, "updates") },
+        ).map { it.canonicalPath + File.separator }
+        if (roots.none { canonical.startsWith(it) }) return false
         val uri = if (Build.VERSION.SDK_INT >= 24) {
             FileProvider.getUriForFile(activity, "${activity.packageName}.files", file)
         } else {
@@ -194,6 +208,7 @@ object NimbusPlugin {
         val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         activity.startActivity(intent)
+        return true
     }
 
     /**

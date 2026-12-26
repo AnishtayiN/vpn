@@ -64,6 +64,28 @@ class SocksProbe {
   /// Connectivity only: a reply that left through the physical line (the
   /// TUN default route installed but not winning) also succeeds here. Use
   /// [deviceExit] + [EgressCheck] when the *egress* has to be proven.
+  /// Device-proof targets, HTTPS only (Phase 3 residual): a plain-HTTP
+  /// answer can be forged by a captive portal / on-path attacker, so
+  /// it must never count as proof the device path carries traffic.
+  static const proveDeviceUrls = <String>[
+    'https://1.1.1.1/cdn-cgi/trace',
+    'https://www.cloudflare.com/cdn-cgi/trace',
+    'https://detectportal.firefox.com/success.txt',
+  ];
+
+  /// True only for an https probe URL (Phase 3 residual). Remote-config
+  /// gate probes already filter to https; _probeUrl enforces it again
+  /// so no caller can reintroduce a forgeable plain-HTTP measurement.
+  static bool isAllowedProbeUrl(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return false;
+    if (uri.scheme == 'https') return true;
+    // Plain HTTP only to loopback (local test/dev servers): it never
+    // leaves the device, so it cannot be forged by an on-path attacker.
+    return uri.scheme == 'http' &&
+        (uri.host == '127.0.0.1' || uri.host == '::1' || uri.host == 'localhost');
+  }
+
   static Future<int> proveDevice({
     Duration timeout = const Duration(seconds: 12),
     int attempts = 2,
@@ -71,17 +93,17 @@ class SocksProbe {
     // `trace` targets must answer with a parseable trace body carrying an
     // `ip=` line — a redirect/captive-portal page never counts as proof.
     // The connectivity-check target must answer with its expected body.
-    const targets = <({String host, String path, bool trace})>[
-      (host: '1.1.1.1', path: '/cdn-cgi/trace', trace: true),
-      (host: 'www.cloudflare.com', path: '/cdn-cgi/trace', trace: true),
-      (host: 'detectportal.firefox.com', path: '/success.txt', trace: false),
+    const targets = <({String url, bool trace})>[
+      (url: 'https://1.1.1.1/cdn-cgi/trace', trace: true),
+      (url: 'https://www.cloudflare.com/cdn-cgi/trace', trace: true),
+      (url: 'https://detectportal.firefox.com/success.txt', trace: false),
     ];
     Object? lastError;
     for (var attempt = 0; attempt < attempts; attempt++) {
       for (final target in targets) {
         try {
           final r = await _directGetUri(
-            Uri.parse('http://${target.host}${target.path}'),
+            Uri.parse(target.url),
             timeout: timeout,
           );
           if (target.trace) {
@@ -336,9 +358,9 @@ class SocksProbe {
   static Future<({String log, String? ip, String country, int? pingMs})>
       _probeUrl(String url, Duration timeout) async {
     final uri = Uri.tryParse(url);
-    if (uri == null || (uri.scheme != 'https' && uri.scheme != 'http')) {
+    if (uri == null || !isAllowedProbeUrl(url)) {
       return (
-        log: '$url → skipped (not an http(s) URL)',
+        log: '$url → skipped (not an https URL)',
         ip: null,
         country: '',
         pingMs: null,

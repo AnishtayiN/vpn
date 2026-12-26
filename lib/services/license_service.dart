@@ -13,11 +13,14 @@ import '../data/jalali.dart';
 /// Client for the VoidrauVPN license backend (Cloudflare Worker).
 ///
 /// The Worker exposes:
-///   GET  /api/license?key=XXXX&deviceId=...&deviceName=...&platform=...&appVersion=...
+///   POST /api/license {key, deviceId, deviceName, platform, appVersion}
 ///        → { ok, plan, expiresAt, serverTime, remainingSeconds, isPaid,
 ///            maxUsers, activeSessions, sessionId, sessionActive, sessions }
+///        (Phase 3.6: the key travels in the POST body, never in a URL
+///        query string that lands in logs; the Worker still accepts the
+///        legacy GET form, deprecated, for older builds.)
 ///   POST /api/trial {telegramId}        → { ok, key, expiresAt, serverTime } (trial)
-///   GET  /api/status?key=XXXX&deviceId=... → same shape as /license + sessionActive
+///   POST /api/status {key, deviceId}    → same shape as /license + sessionActive
 ///   GET  /api/health                    → { ok, service, time }
 ///   POST /api/sessions/revoke {key, sessionId, deviceId} → { ok, sessions }
 ///   POST /api/sessions/revoke-all {key, deviceId, keepSessionId?}
@@ -289,6 +292,26 @@ class LicenseService {
     return legacy?.group(0)?.toUpperCase();
   }
 
+  /// Display form of a licence key: only the last segment shows
+  /// (Phase 3.6). Snackbars and the licence page must never print the
+  /// full bearer secret where a screenshot or shoulder-surfer gets it.
+  /// Copy-to-clipboard still copies the real key.
+  static String maskKey(String? key) {
+    final k = (key ?? '').trim();
+    if (k.isEmpty) return '';
+    final parts = k.split('-');
+    final last = parts.last;
+    if (parts.length < 2) return '••••$last';
+    return '${parts.first}-••••-••••-$last';
+  }
+
+  /// True when an HTTP status is a transient server-side failure
+  /// (Phase 3.6): 429 / 5xx get the same offline grace as a network
+  /// error instead of locking out a paying user. Authoritative 4xx
+  /// (invalid/revoked/expired/session-limit) never do.
+  static bool isTransientStatus(int statusCode) =>
+      statusCode == 429 || statusCode >= 500;
+
   Future<void> load() async {
     if (_loaded) return;
     final prefs = await SharedPreferences.getInstance();
@@ -465,17 +488,22 @@ class LicenseService {
     }
     final httpClient = client ?? http.Client();
     try {
-      final query = <String, String>{'key': k};
+      // Phase 3.6: key in the POST body, never the URL.
+      final body = <String, String>{'key': k};
       if (deviceId != null) {
-        query['deviceId'] = deviceId;
-        query['deviceName'] = deviceName;
-        query['platform'] = platform;
-        query['appVersion'] = AppInfo.version;
+        body['deviceId'] = deviceId;
+        body['deviceName'] = deviceName;
+        body['platform'] = platform;
+        body['appVersion'] = AppInfo.version;
       }
       final res = await httpClient
-          .get(
-            Uri.parse('$apiBase/api/license').replace(queryParameters: query),
-            headers: {'User-Agent': 'VoidrauVPN/${AppInfo.version}'},
+          .post(
+            Uri.parse('$apiBase/api/license'),
+            headers: {
+              'Content-Type': 'application/json',
+              'User-Agent': 'VoidrauVPN/${AppInfo.version}',
+            },
+            body: jsonEncode(body),
           )
           .timeout(const Duration(seconds: 15));
       if (res.statusCode == 409) {
@@ -489,15 +517,38 @@ class LicenseService {
         return false;
       }
       if (res.statusCode != 200) {
-        _lastError = 'server-${res.statusCode}';
+        if (isTransientStatus(res.statusCode)) {
+          // 5xx/429: the server is having a bad day, not a verdict on
+          // this licence. Same grace as a network error (Phase 3.6).
+          _lastError = 'network';
+          return isActive;
+        }
+        // Authoritative 4xx (invalid 404 / revoked 403 / expired 410):
+        // surface the Worker's error code, and clear the stored key
+        // only when the key we checked IS the stored one.
+        String? code;
+        try {
+          final parsed = jsonDecode(res.body);
+          if (parsed is Map<String, dynamic>) {
+            code = parsed['error'] as String?;
+          }
+        } catch (_) {}
+        _lastError = code ?? 'server-${res.statusCode}';
+        if (_key == k &&
+            (_lastError == 'invalid' ||
+                _lastError == 'revoked' ||
+                _lastError == 'expired')) {
+          await _clearStoredLicense();
+        }
         return false;
       }
       final data = jsonDecode(res.body) as Map<String, dynamic>;
       if (data['ok'] != true) {
         _lastError = (data['error'] as String?) ?? 'invalid';
         // Only wipe the stored key if we checked *that* key and it is
-        // genuinely rejected — a network error must never log someone out.
-        if (keyOverride != null || _key == k) {
+        // genuinely rejected — a mistyped override or a network error
+        // must never log someone out.
+        if (_key == k) {
           if (_lastError == 'invalid' || _lastError == 'revoked') {
             await _clearStoredLicense();
           }
