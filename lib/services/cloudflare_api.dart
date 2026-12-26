@@ -55,11 +55,13 @@ class CloudflareApi {
   /// The bundled worker's version, bumped with every change to
   /// worker/worker.js; deployments older than [minWorkerVersion] are
   /// redeployed automatically, the rest offer an update.
-  static const workerVersion = 1;
+  static const workerVersion = 2;
   static const minWorkerVersion = 1;
 
-  /// The worker's only binding (plain text): base64 of a JSON object,
-  /// see [encodeEnv].
+  /// The worker's only binding: base64 of a JSON object, see [encodeEnv].
+  /// Uploaded as a secret_text binding (it carries the VLESS UUID), so its
+  /// value is not readable back from the Cloudflare dashboard or API; the
+  /// worker still reads it as `env.ENV`, exactly like a plain_text binding.
   static const envVar = 'ENV';
 
   /// ENV's value: `{v, id, pips, fb}` as JSON, base64.
@@ -255,7 +257,7 @@ class CloudflareApi {
       'main_module': 'worker.js',
       'compatibility_date': _currentCompatibilityDate(),
       'bindings': [
-        {'type': 'plain_text', 'name': envVar, 'text': env},
+        {'type': 'secret_text', 'name': envVar, 'text': env},
       ],
     };
     await _sendMultipart(

@@ -148,11 +148,58 @@ const appConfigOf = async (env) => {
 const REFERRAL_REWARD_JOINS = 3; // every N joins
 const REFERRAL_REWARD_DAYS = 7; // → N days credit
 
-function keygen() {
+function keygen(env) {
+  // Phase-1 (1.3): 128-bit keys (4x8 hex) once the shipped client can
+  // extract them (v1.9.4 regex only matches VDRV-XXXX-XXXX-XXXX, so
+  // issuing long keys today would break paste-activation). Enable by
+  // setting LONG_KEYS=1 after the Phase-2/3 client release; validation
+  // accepts both formats either way (keys are looked up verbatim).
+  if (env && String(env.LONG_KEYS || '') === '1') {
+    const seg = () => crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase();
+    return `VDRV-${seg()}-${seg()}-${seg()}-${seg()}`;
+  }
   const seg = () =>
     crypto.randomUUID().replace(/-/g, '').slice(0, 4).toUpperCase();
   return `VDRV-${seg()}-${seg()}-${seg()}`;
 }
+
+const normalizeKey = (k) => String(k || '').trim().toUpperCase();
+// 1.8: exact command token, incl. /cmd@BotUsername form.
+const isCmd = (text, cmd) => {
+  const tok = String(text || '').split(/\s+/)[0] || '';
+  return tok === cmd || tok.startsWith(cmd + '@');
+};
+
+// Constant-time string compare via SHA-256 digests (1.2).
+async function timingSafeEqualStr(a, b) {
+  const enc = new TextEncoder();
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(String(a || ''))),
+    crypto.subtle.digest('SHA-256', enc.encode(String(b || ''))),
+  ]);
+  const va = new Uint8Array(da), vb = new Uint8Array(db);
+  let diff = 0;
+  for (let i = 0; i < va.length; i++) diff |= va[i] ^ vb[i];
+  return diff === 0;
+}
+
+// Best-effort per-isolate rate limit (1.5): no KV writes, so it cannot
+// burn the free-tier write quota; resets when the isolate recycles.
+const _rlBuckets = new Map();
+function rateLimited(bucket, limit, windowSec) {
+  const now = Math.floor(Date.now() / 1000);
+  const win = Math.floor(now / windowSec);
+  const k = bucket + ':' + win;
+  const n = (_rlBuckets.get(k) || 0) + 1;
+  _rlBuckets.set(k, n);
+  if (_rlBuckets.size > 5000) {
+    for (const key of _rlBuckets.keys()) if (!key.endsWith(':' + win)) _rlBuckets.delete(key);
+  }
+  return n > limit;
+}
+const tooMany = () => new Response(JSON.stringify({ ok: false, error: 'rate-limited' }), {
+  status: 429, headers: { 'content-type': 'application/json; charset=utf-8', 'retry-after': '60' },
+});
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -502,7 +549,14 @@ async function getLic(env, key) {
   if (!key) return null;
   const raw = await env.LICENSES.get(`lic:${key}`);
   if (raw == null) return null;
-  const lic = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  let lic;
+  try {
+    lic = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  } catch (_) {
+    // 1.8: corrupt record quarantines instead of 500ing forever.
+    try { await env.LICENSES.put(`quarantine:lic:${key}`, String(raw).slice(0, 4096), { expirationTtl: 86400 * 30 }); } catch (_) {}
+    return null;
+  }
   // v2.1: licences minted before sessions existed have no sessions /
   // maxUsers fields — default them in memory (maxUsers 1, never silently
   // multi-user; trial is always 1). The defaults are persisted on the
@@ -534,7 +588,8 @@ async function addCredit(env, tid, days) {
 }
 
 async function mintKey(env, tid, days, plan = 'custom') {
-  const key = keygen();
+  let key = keygen(env);
+  for (let i = 0; i < 5 && (await env.LICENSES.get(`lic:${key}`)) != null; i++) key = keygen(env);
   const now = Math.floor(Date.now() / 1000);
   // H3 fix: a fresh licence starts with days: 0 and expiresAt: now.
   // extend() is the SINGLE place that adds days, so mintKey()+extend(days)
@@ -548,8 +603,7 @@ async function mintKey(env, tid, days, plan = 'custom') {
 }
 
 async function extend(env, key, days) {
-  const raw = await env.LICENSES.get(`lic:${key}`);
-  const lic = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  const lic = await getLic(env, key);
   if (!lic) return null;
   const now = Math.floor(Date.now() / 1000);
   const base = lic.expiresAt && lic.expiresAt > now ? lic.expiresAt : now;
@@ -613,8 +667,7 @@ async function spendCredit(env, key, tid) {
 }
 
 async function upgradePlan(env, key, plan) {
-  const raw = await env.LICENSES.get(`lic:${key}`);
-  const lic = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  const lic = await getLic(env, key);
   if (!lic || lic.plan === plan) return;
   lic.plan = plan;
   await putLic(env, key, lic);
@@ -1147,7 +1200,6 @@ async function maybeSendExpiryReminder(env, tid) {
     if (daysLeft < 0 || daysLeft > 3) return false;
     const today = tehranDate();
     if (await env.LICENSES.get(`remind:${tid}:${today}`)) return false;
-    await env.LICENSES.put(`remind:${tid}:${today}`, '1');
     const when = daysLeft === 0 ? 'امروز' : `تا ${daysLeft} روز دیگر`;
     await tg(env.BOT_TOKEN, 'sendMessage', {
       chat_id: tid,
@@ -1155,6 +1207,7 @@ async function maybeSendExpiryReminder(env, tid) {
       parse_mode: 'Markdown',
       reply_markup: { inline_keyboard: [[{ text: '🛒 خرید / تمدید', callback_data: 'buy' }], [{ text: '🏠 خانه', callback_data: 'home' }]] },
     });
+    await env.LICENSES.put(`remind:${tid}:${today}`, '1');
     return true;
   } catch (_) {
     return false;
@@ -1207,7 +1260,7 @@ async function runBroadcast(env, adminTid, bc, list) {
         }
       })
     );
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await new Promise((resolve) => setTimeout(resolve, 600)); // 1.8: ~25 msg/s pacing
   }
   return { n, fail };
 }
@@ -1415,7 +1468,10 @@ async function handleHttp(request, env, ctx) {
 
   // ── HTTP API ──────────────────────────────────────────────────────────
   if (url.pathname === '/api/license' || url.pathname === '/api/status') {
-    const key = (url.searchParams.get('key') || '').trim();
+    const ip = request.headers.get('cf-connecting-ip') || 'x';
+    if (rateLimited('lic-ip:' + ip, 120, 60)) return tooMany();
+    const key = normalizeKey(url.searchParams.get('key'));
+    if (key && rateLimited('lic-key:' + key, 240, 60)) return tooMany();
     if (!key) return json({ ok: false, error: 'missing-key' }, 400);
     const lic = await getLic(env, key);
     // L1: errors carry real HTTP statuses now (revoked 403, invalid 404)
@@ -1430,6 +1486,10 @@ async function handleHttp(request, env, ctx) {
     }
     const isLicense = url.pathname === '/api/license';
     const deviceId = (url.searchParams.get('deviceId') || '').trim();
+    // 1.6: reject the reserved legacy seat name and unbounded ids.
+    if (deviceId && (deviceId === 'legacy' || !/^[A-Za-z0-9_-]{8,64}$/.test(deviceId))) {
+      return json({ ok: false, error: 'bad-device' }, 400);
+    }
     const base = {
       ok: true,
       key: lic.key,
@@ -1449,7 +1509,7 @@ async function handleHttp(request, env, ctx) {
       if (ensureLegacySession(lic, now)) await putLic(env, key, lic);
       return json({
         ...base,
-        sessions: normalizeSessions(lic).map(sessionSummary),
+        sessions: [],
         activeSessions: activeSessionsOf(lic, now).length,
       });
     }
@@ -1467,15 +1527,17 @@ async function handleHttp(request, env, ctx) {
       const mine = sessions.find((s) => s.deviceId === deviceId);
       let sessionActive = false;
       if (mine) {
-        mine.lastSeen = now;
-        lic.sessions = sessions;
-        await putLic(env, key, lic);
+        if (now - (mine.lastSeen || 0) > 600) {
+          mine.lastSeen = now;
+          lic.sessions = sessions;
+          await putLic(env, key, lic);
+        }
         sessionActive = true;
       }
       return json({
         ...base,
         sessionActive,
-        sessions: sessions.map(sessionSummary),
+        sessions: mine ? sessions.map(sessionSummary) : [],
         activeSessions: activeSessionsOf(lic, now).length,
       });
     }
@@ -1499,10 +1561,12 @@ async function handleHttp(request, env, ctx) {
   // licence's own sessions (proof of ownership from the app side); the
   // bot manages sessions with telegramId ownership instead.
   if ((url.pathname === '/api/sessions/revoke' || url.pathname === '/api/sessions/revoke-all') && request.method === 'POST') {
+    const ip = request.headers.get('cf-connecting-ip') || 'x';
+    if (rateLimited('ses-ip:' + ip, 60, 60)) return tooMany();
     const body = await request.json().catch(() => ({}));
-    const key = String(body.key || '').trim();
+    const key = normalizeKey(body.key);
     const deviceId = String(body.deviceId || '').trim();
-    if (!key || !deviceId) return json({ ok: false, error: 'missing-params' }, 400);
+    if (!key || !deviceId || deviceId === 'legacy' || !/^[A-Za-z0-9_-]{8,64}$/.test(deviceId)) return json({ ok: false, error: 'missing-params' }, 400);
     const lic = await getLic(env, key);
     if (!lic || !lic.expiresAt) return json({ ok: false, error: 'invalid' }, 404);
     if (lic.plan === 'revoked') return json({ ok: false, error: 'revoked' }, 403);
@@ -1553,10 +1617,19 @@ async function handleHttp(request, env, ctx) {
     if (!/^\d{3,}$/.test(tid)) return json({ ok: false, error: 'bad-id' }, 400);
 
     const ip = request.headers.get('cf-connecting-ip') || 'x';
-    const rlKey = `rl:${ip}`;
-    const rl = parseInt((await env.LICENSES.get(rlKey)) || '0');
-    if (rl >= 5) return json({ ok: false, error: 'rate-limited' }, 429);
-    await env.LICENSES.put(rlKey, String(rl + 1), { expirationTtl: 600 });
+    if (rateLimited('trial-ip:' + ip, 5, 600)) return tooMany();
+    // 1.1: bot-minted one-time trial token (Phase-2 client sends it).
+    // When REQUIRE_TRIAL_TOKEN=1 the legacy telegramId-only path closes;
+    // until the client ships, a presented token is validated+consumed
+    // and the legacy path stays for v1.9.4 compatibility.
+    const trialToken = String(body.trialToken || '').trim();
+    if (trialToken || String(env.REQUIRE_TRIAL_TOKEN || '') === '1') {
+      const stored = trialToken ? await env.LICENSES.get(`trialtoken:${tid}`) : null;
+      if (!stored || !(await timingSafeEqualStr(trialToken, stored))) {
+        return json({ ok: false, error: 'bad-trial-token' }, 403);
+      }
+      await env.LICENSES.delete(`trialtoken:${tid}`);
+    }
 
     const used2 = await env.LICENSES.get(`trial:${tid}`);
     if (used2) return json({ ok: false, error: 'trial-used' }, 200);
@@ -1566,14 +1639,9 @@ async function handleHttp(request, env, ctx) {
     const exLic = existing ? await getLic(env, existing) : null;
     const now = Math.floor(Date.now() / 1000);
     if (exLic && exLic.expiresAt && exLic.expiresAt > now && exLic.plan !== 'trial' && exLic.plan !== 'revoked') {
-      return json({
-        ok: true,
-        key: existing,
-        plan: exLic.plan,
-        expiresAt: exLic.expiresAt,
-        serverTime: now,
-        isPaid: true,
-      });
+      // 1.1 CRITICAL: never return the paid key to an unauthenticated
+      // caller who only knows a (semi-public) telegramId.
+      return json({ ok: true, alreadyPaid: true, plan: exLic.plan, expiresAt: exLic.expiresAt, serverTime: now, isPaid: true });
     }
 
     // M5: claim the trial BEFORE minting, then verify the claim survived.
@@ -1612,14 +1680,13 @@ async function handleHttp(request, env, ctx) {
     // so /diag can show it (the C2 verification gap: getWebhookInfo never
     // exposes the secret itself). Recorded before the 403 return, so a
     // rejected request is itself visible as seen:false.
-    try {
-      await env.LICENSES.put(
-        'whHeader',
-        JSON.stringify({ at: new Date().toISOString(), seen: !!(whs && hdr && hdr === whs), configured: !!whs })
-      );
-    } catch (_) {}
-    if (whs && hdr !== whs) return new Response('forbidden', { status: 403 });
-    const upd = await request.json();
+    // 1.2 CRITICAL: fail closed. Live worker has the secret configured
+    // (KV set:whsecret and/or env), verified before deploy.
+    if (!whs || !hdr || !(await timingSafeEqualStr(hdr, whs))) {
+      return new Response('forbidden', { status: 403 });
+    }
+    const upd = await request.json().catch(() => null);
+    if (!upd || typeof upd !== 'object') return new Response('bad request', { status: 400 });
 
     try {
       await env.LICENSES.put(
@@ -1629,7 +1696,7 @@ async function handleHttp(request, env, ctx) {
           kind: upd.message
             ? 'message(' + String(upd.message.text || '').length + 'ch)'
             : upd.callback_query
-            ? 'callback:' + upd.callback_query.data
+            ? 'callback'
             : 'other',
           from: upd.message?.from?.id || upd.callback_query?.from?.id || null,
         })
@@ -1663,6 +1730,13 @@ async function handleHttp(request, env, ctx) {
   }
 
   if (url.pathname === '/setup') {
+    // 1.8: /setup re-registers the webhook — gate it behind the diag
+    // key (header or ?k=) so strangers cannot churn webhook config.
+    const setupDiag = await env.LICENSES.get('set:diagkey');
+    const setupKey = request.headers.get('x-diag-key') || url.searchParams.get('k') || '';
+    if (!setupDiag || !(await timingSafeEqualStr(setupKey, setupDiag))) {
+      return json({ ok: false, error: 'forbidden' }, 403);
+    }
     const self = `${url.protocol}//${url.host}/webhook`;
     // C2: the webhook secret lives in KV (set:whsecret) or the WEBHOOK_SECRET
     // env secret; /setup (re)registers the webhook WITH this secret_token.
@@ -1730,10 +1804,11 @@ async function handleHttp(request, env, ctx) {
     // diag key stored in KV (set:diagkey); the admin gets the full URL from
     // the bot with /diagkey, never from chat or the repo.
     const diagKey = await env.LICENSES.get('set:diagkey');
+    const diagGiven = request.headers.get('x-diag-key') || url.searchParams.get('k') || '';
     if (
       String(url.searchParams.get('a') || '') !== String(env.ADMIN_ID || '') ||
       !diagKey ||
-      String(url.searchParams.get('k') || '') !== diagKey
+      !(await timingSafeEqualStr(diagGiven, diagKey))
     ) {
       return json({ ok: false, error: 'forbidden' }, 403);
     }
@@ -1815,6 +1890,12 @@ async function handle(upd, env, steps, ctx) {
       } else if (!Number.isFinite(days) || days < 1 || days > 3650) {
         out = { text: '❌ تعداد روز نامعتبر در دکمهٔ تایید.' };
       } else {
+        // 1.4: claim approval so double-tap cannot double-credit.
+        const okClaim = crypto.randomUUID();
+        await env.LICENSES.put(`okclaim:${target}`, okClaim, { expirationTtl: 300 });
+        if ((await env.LICENSES.get(`okclaim:${target}`)) !== okClaim) {
+          out = { text: `ℹ️ رسید کاربر ${target} در حال پردازش است.` };
+        } else {
         await env.LICENSES.delete(`receipt:${target}`);
         await env.LICENSES.put('stat:pending', String(await countPending(env)));
         await setReceiptStatus(env, target, 'approved', null);
@@ -1869,6 +1950,8 @@ async function handle(upd, env, steps, ctx) {
           );
         }
         out = { text: `✅ رسید تایید و کد به کاربر ${target} ارسال شد.` };
+        try { await env.LICENSES.delete(`okclaim:${target}`); } catch (_) {}
+        }
       }
     } else if (cb.data.startsWith('rej:') && String(tid) === String(env.ADMIN_ID)) {
       const ru = cb.data.slice(4);
@@ -2012,6 +2095,12 @@ async function handle(upd, env, steps, ctx) {
           await env.LICENSES.delete(`gift:${tid}`);
           out = { text: err === 'over-credit' ? '❌ اعتبار ذخیرهٔ شما کمتر از مقدار هدیه است.' : '❌ درخواست هدیه نامعتبر است.', reply_markup: { inline_keyboard: homeRow() } };
         } else {
+          // 1.4: claim the gift so a double-tap cannot double-spend.
+          const giftClaim = crypto.randomUUID();
+          await env.LICENSES.put(`giftclaim:${tid}`, giftClaim, { expirationTtl: 300 });
+          if ((await env.LICENSES.get(`giftclaim:${tid}`)) !== giftClaim) {
+            out = { text: '⚠️ هدیه در حال پردازش است — کمی صبر کنید.', reply_markup: { inline_keyboard: homeRow() } };
+          } else {
           // M3: re-read the credit right before deducting — if another
           // concurrent gift changed it, abort instead of overspending.
           const creditNow = parseInt((await env.LICENSES.get(`credit:${tid}`)) || '0');
@@ -2025,7 +2114,7 @@ async function handle(upd, env, steps, ctx) {
           if (fl && fl.expiresAt) {
             await extend(env, fk, g.days);
           } else {
-            fk = await issueKey(env, g.friend, g.days, 'paid');
+            fk = await issueKey(env, g.friend, g.days, 'credit');
           }
           const flic = await getLic(env, fk);
           const gl = parseInt((await env.LICENSES.get(`giftlog:${tid}`)) || '0');
@@ -2043,6 +2132,8 @@ async function handle(upd, env, steps, ctx) {
             parse_mode: 'Markdown',
             reply_markup: { inline_keyboard: homeRow() },
           };
+          }
+          try { await env.LICENSES.delete(`giftclaim:${tid}`); } catch (_) {}
           }
         }
       }
@@ -2547,7 +2638,7 @@ async function ensureIndexed(env, tid) {
       await sendReply(env, tid, (await buildStatsMessage(env)), steps);
       return;
     }
-    if (text.startsWith('/find')) {
+    if (isCmd(text, '/find')) {
       const q = (text.split(/\s+/)[1] || '').trim();
       if (!q) {
         await sendReply(env, tid, {text: 'فرمت: /find <آیدی عددی یا کد لایسنس>'});
@@ -2573,7 +2664,7 @@ async function ensureIndexed(env, tid) {
     }
     // v2.1: /setusers <key|tid> <1..5> — set a licence's device limit.
     // Trial is always 1 user and cannot be changed.
-    if (text.startsWith('/setusers')) {
+    if (isCmd(text, '/setusers')) {
       const [, keyS, nS] = text.split(/\s+/);
       const n = parseInt(nS || '0', 10);
       if (!keyS || !Number.isFinite(n) || n < 1 || n > 5) {
@@ -2605,7 +2696,7 @@ async function ensureIndexed(env, tid) {
       await sendReply(env, tid, {text: `✅ حداکثر کاربر لایسنس \`${key}\` به *${n} کاربر* تغییر کرد.\n📱 نشست‌های ثبت‌شده: ${cnt}`, parse_mode: 'Markdown'});
       return;
     }
-    if (text.startsWith('/revoke')) {
+    if (isCmd(text, '/revoke')) {
       const q = (text.split(/\s+/)[1] || '').trim();
       if (!q) {
         await sendReply(env, tid, {text: 'فرمت: /revoke <آیدی عددی یا کد لایسنس>'});
@@ -2635,10 +2726,10 @@ async function ensureIndexed(env, tid) {
       await sendReply(env, tid, {text: `🚫 لایسنس \`${key}\` باطل گردید.`, parse_mode: 'Markdown'});
       return;
     }
-    if (text.startsWith('/adddays')) {
+    if (isCmd(text, '/adddays')) {
       const [, targetS, daysS] = text.split(/\s+/);
       const days = parseInt(daysS || '0');
-      if (!targetS || !Number.isFinite(days) || days < 1) {
+      if (!targetS || !Number.isFinite(days) || days < 1 || days > 3650) {
         await sendReply(env, tid, {text: 'فرمت: /adddays <آیدی یا کد> <تعداد روز>'});
         return;
       }
@@ -2675,7 +2766,7 @@ async function ensureIndexed(env, tid) {
       }
       return;
     }
-    if (text.startsWith('/gen')) {
+    if (isCmd(text, '/gen')) {
       const [, daysS, tidS] = text.split(/\s+/);
       const days = parseInt(daysS || '30');
       const target = tidS ? parseInt(tidS) : tid;
@@ -2689,7 +2780,7 @@ async function ensureIndexed(env, tid) {
           parse_mode: 'Markdown',});
       return;
     }
-    if (text.startsWith('/ok')) {
+    if (isCmd(text, '/ok')) {
       const [, tidS, daysS] = text.split(/\s+/);
       const target = parseInt(tidS);
       const days = parseInt(daysS || '30');
@@ -2745,7 +2836,7 @@ async function ensureIndexed(env, tid) {
       );
       return;
     }
-    if (text.startsWith('/fix')) {
+    if (isCmd(text, '/fix')) {
       const target = (text.split(/\s+/)[1] || '').trim();
       if (!target) {
         await sendReply(env, tid, {text: 'فرمت: /fix <آیدی کاربر>'});
@@ -3138,8 +3229,10 @@ async function recentUsers(env) {
 }
 
 async function exportBackup(env, tid) {
-  const idx = JSON.parse((await env.LICENSES.get('userIndex')) || '[]');
-  const out = await mapLimit(idx.slice(0, 250), 25, async (u) => {
+  let idx = [];
+  try { idx = JSON.parse((await env.LICENSES.get('userIndex')) || '[]'); } catch (_) {}
+  if (!Array.isArray(idx)) idx = [];
+  const out = await mapLimit(idx, 25, async (u) => {
     const k = await env.LICENSES.get(`user:${u}`);
     const l = k ? await getLic(env, k) : null;
     return { id: u, key: k || null, plan: l?.plan || null, expiresAt: l?.expiresAt || null };
@@ -3157,11 +3250,17 @@ async function exportBackup(env, tid) {
     body: fd,
   });
   const j = await up.json().catch(() => ({}));
-  if (j.ok) return { text: `💾 پشتیبان کامل (${out.length} کاربر) به‌صورت فایل ارسال شد 👆` };
-  return { text: `💾 خروجی پشتیبان:\n\`\`\`json\n${body.slice(0, 3000)}\n\`\`\``, parse_mode: 'Markdown' };
+  if (j.ok) return { text: `💾 پشتیبان (${out.length} از ${idx.length} کاربر) به‌صورت فایل ارسال شد 👆` };
+  // 1.8: never paste licence keys into chat as a fallback.
+  return { text: '💾 ارسال فایل پشتیبان ناموفق بود؛ دوباره تلاش کنید.' };
 }
 
 async function doTrial(env, tid) {
+  // 1.1: mint the one-time app trial token (10 min) for the Phase-2
+  // client; harmless for current clients.
+  try {
+    await env.LICENSES.put(`trialtoken:${tid}`, crypto.randomUUID().replace(/-/g, ''), { expirationTtl: 600 });
+  } catch (_) {}
   const used = await env.LICENSES.get(`trial:${tid}`);
   if (used) {
     const key = await userKey(env, tid);

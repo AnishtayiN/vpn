@@ -116,3 +116,12 @@ wrangler deploy
 | `giftlog:{tid}` | تعداد هدیه‌های فرستاده‌شده |
 | `stat:checkins:{date}` | تعداد چک‌این‌های امروز |
 | `cache:relfiles:stale` | (جدید در v2.1) آخرین لیست فایل‌های ریلیز، بدون انقضا — fallback وقتی GitHub در دسترس نیست |
+
+## Phase 1 security hardening (audit-fix/phase-1)
+- `/api/trial` never returns an existing paid key (`alreadyPaid` only).
+- Webhook auth is fail-closed with constant-time secret compare; `/setup` needs the diag key (`x-diag-key` header).
+- Bot mints one-time `trialtoken:{tid}` (10 min); set `REQUIRE_TRIAL_TOKEN=1` after the client sends it.
+- 128-bit keys behind `LONG_KEYS=1` (enable after client key-extraction supports the long format); old keys keep working.
+- Per-isolate rate limits on license/status/sessions/trial; `deviceId=legacy` rejected; session metadata only for member devices.
+- Gift/receipt-approval claims, corrupt-record quarantine, exact admin command matching, honest backup export.
+- Deferred: Durable Objects / Queue (architectural, needs staging migration), referral credit-on-activation.

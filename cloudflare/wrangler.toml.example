@@ -1,0 +1,15 @@
+name = "voidrau"
+main = "license-worker.js"
+compatibility_date = "2026-10-13"
+
+[triggers]
+crons = ["0 5 * * *"]
+
+[[kv_namespaces]]
+binding = "LICENSES"
+id = "<YOUR_KV_NAMESPACE_ID>"
+
+# Secrets (wrangler secret put): BOT_TOKEN, ADMIN_ID, BOT_USERNAME,
+# WEBHOOK_SECRET. Do not commit real ids/tokens. Phase-1 flags:
+# LONG_KEYS=1 (after client supports 128-bit keys),
+# REQUIRE_TRIAL_TOKEN=1 (after client sends bot trial token).
