@@ -58,6 +58,13 @@ class LicenseService {
   /// as a one-time migration source — see [load].
   static const _licenseKeyStorageKey = 'license.key';
 
+  // Phase 2.6: the cached verdict (expiry/plan/checked-at/session) lives
+  // in secure storage too — in plaintext SharedPreferences it was one
+  // JSON edit away from unlimited paid access. The _pref* keys above are
+  // only a one-time migration source now.
+  static const _verdictPrefix = 'license.verdict.';
+  static const _watermarkKey = 'license.serverWatermark';
+
   /// Secure-storage key for the stable per-device id (see [generateDeviceId]).
   static const deviceIdStorageKey = 'device.id';
 
@@ -77,6 +84,7 @@ class LicenseService {
   bool _loaded = false;
   String? _lastError;
 
+  DateTime? _serverWatermark;
   int? _maxUsers;
   List<LicenseSession> _sessions = const [];
   String? _sessionId;
@@ -203,6 +211,14 @@ class LicenseService {
   bool get isActive {
     if (_key == null || _expiresAt == null) return false;
     final now = DateTime.now().toUtc();
+    // Clock-rollback guard: the last server time we ever saw is a
+    // watermark in secure storage; a local clock materially behind it
+    // means the clock was rolled back to stretch the licence — fail
+    // closed until the next successful server check.
+    final wm = _serverWatermark;
+    if (wm != null && now.isBefore(wm.subtract(const Duration(minutes: 5)))) {
+      return false;
+    }
     if (now.isBefore(_expiresAt!)) return true;
     // Expired — allow the offline grace window since the last *successful*
     // server check, so outages don't lock people out.
@@ -256,15 +272,21 @@ class LicenseService {
     }
   }
 
-  /// Extracts a valid license key `VDRV-XXXX-XXXX-XXXX` from any raw text.
+  /// Extracts a valid license key from any raw text. Accepts the new
+  /// 128-bit format `VDRV-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX` (Phase 1
+  /// LONG_KEYS) and grandfathered legacy `VDRV-XXXX-XXXX-XXXX` keys.
   static String? extractKey(String? text) {
     if (text == null || text.trim().isEmpty) return null;
-    final regex = RegExp(
+    final long = RegExp(
+      r'VDRV-[A-Z0-9]{8}-[A-Z0-9]{8}-[A-Z0-9]{8}-[A-Z0-9]{8}',
+      caseSensitive: false,
+    ).firstMatch(text);
+    if (long != null) return long.group(0)?.toUpperCase();
+    final legacy = RegExp(
       r'VDRV-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}',
       caseSensitive: false,
-    );
-    final match = regex.firstMatch(text);
-    return match?.group(0)?.toUpperCase();
+    ).firstMatch(text);
+    return legacy?.group(0)?.toUpperCase();
   }
 
   Future<void> load() async {
@@ -294,13 +316,38 @@ class LicenseService {
       }
     }
     _key = (key != null && key.isNotEmpty) ? key : null;
-    final exp = prefs.getString(_prefExpires);
+    Future<String?> verdict(String name, String legacyPref) async {
+      try {
+        final v = await _deviceStorage.read(key: '$_verdictPrefix$name');
+        if (v != null) return v;
+      } catch (_) {}
+      // One-time migration from plaintext SharedPreferences.
+      final legacy = legacyPref == _prefMaxUsers
+          ? prefs.getInt(legacyPref)?.toString()
+          : prefs.getString(legacyPref);
+      if (legacy != null) {
+        try {
+          await _deviceStorage.write(
+              key: '$_verdictPrefix$name', value: legacy);
+        } catch (_) {}
+        await prefs.remove(legacyPref);
+      }
+      return legacy;
+    }
+
+    final exp = await verdict('expiresAt', _prefExpires);
     _expiresAt = exp == null ? null : DateTime.tryParse(exp)?.toUtc();
-    final chk = prefs.getString(_prefCheckedAt);
+    final chk = await verdict('checkedAt', _prefCheckedAt);
     _checkedAt = chk == null ? null : DateTime.tryParse(chk)?.toUtc();
-    _plan = prefs.getString(_prefPlan);
-    _maxUsers = prefs.getInt(_prefMaxUsers);
-    _sessionId = prefs.getString(_prefSessionId);
+    _plan = await verdict('plan', _prefPlan);
+    _maxUsers = int.tryParse(await verdict('maxUsers', _prefMaxUsers) ?? '');
+    _sessionId = await verdict('sessionId', _prefSessionId);
+    try {
+      final wm = await _deviceStorage.read(key: _watermarkKey);
+      _serverWatermark = wm == null ? null : DateTime.tryParse(wm)?.toUtc();
+    } catch (_) {
+      _serverWatermark = null;
+    }
     _loaded = true;
   }
 
@@ -321,30 +368,34 @@ class LicenseService {
       } catch (_) {}
     }
     await prefs.remove(_prefKey);
-    if (_expiresAt == null) {
-      await prefs.remove(_prefExpires);
-    } else {
-      await prefs.setString(_prefExpires, _expiresAt!.toIso8601String());
+    // Verdict fields go to secure storage only; any plaintext copies
+    // left by older builds are deleted on every save.
+    Future<void> put(String name, String? value, String legacyPref) async {
+      await prefs.remove(legacyPref);
+      try {
+        if (value == null) {
+          await _deviceStorage.delete(key: '$_verdictPrefix$name');
+        } else {
+          await _deviceStorage.write(
+              key: '$_verdictPrefix$name', value: value);
+        }
+      } catch (_) {
+        // Secure storage unavailable: verdict stays in memory only and
+        // the next restart re-checks with the server (fail closed).
+      }
     }
-    if (_checkedAt == null) {
-      await prefs.remove(_prefCheckedAt);
-    } else {
-      await prefs.setString(_prefCheckedAt, _checkedAt!.toIso8601String());
-    }
-    if (_plan == null) {
-      await prefs.remove(_prefPlan);
-    } else {
-      await prefs.setString(_prefPlan, _plan!);
-    }
-    if (_maxUsers == null) {
-      await prefs.remove(_prefMaxUsers);
-    } else {
-      await prefs.setInt(_prefMaxUsers, _maxUsers!);
-    }
-    if (_sessionId == null) {
-      await prefs.remove(_prefSessionId);
-    } else {
-      await prefs.setString(_prefSessionId, _sessionId!);
+
+    await put('expiresAt', _expiresAt?.toIso8601String(), _prefExpires);
+    await put('checkedAt', _checkedAt?.toIso8601String(), _prefCheckedAt);
+    await put('plan', _plan, _prefPlan);
+    await put('maxUsers', _maxUsers?.toString(), _prefMaxUsers);
+    await put('sessionId', _sessionId, _prefSessionId);
+    if (_serverWatermark != null) {
+      try {
+        await _deviceStorage.write(
+            key: _watermarkKey,
+            value: _serverWatermark!.toIso8601String());
+      } catch (_) {}
     }
   }
 
@@ -462,7 +513,15 @@ class LicenseService {
               ? DateTime.fromMillisecondsSinceEpoch(exp.toInt() * 1000,
                   isUtc: true)
               : DateTime.tryParse(exp.toString())?.toUtc());
-      _checkedAt = DateTime.now().toUtc();
+      final serverTime = data['serverTime'];
+      final serverNow = serverTime is num
+          ? DateTime.fromMillisecondsSinceEpoch(serverTime.toInt() * 1000,
+              isUtc: true)
+          : DateTime.now().toUtc();
+      _checkedAt = serverNow;
+      if (_serverWatermark == null || serverNow.isAfter(_serverWatermark!)) {
+        _serverWatermark = serverNow;
+      }
       if (!_applySessionFields(data, deviceId)) {
         _lastError = 'session-revoked';
         await _clearStoredLicense();
@@ -591,15 +650,22 @@ class LicenseService {
     }
   }
 
-  /// Ask the backend for a free trial key tied to this install.
-  Future<String?> requestTrial(String telegramId) async {
+  /// Ask the backend for a free trial key tied to this install. When the
+  /// Worker enforces REQUIRE_TRIAL_TOKEN, [trialToken] must be the
+  /// one-time token the bot minted via its /start trial deep link.
+  Future<String?> requestTrial(String telegramId,
+      {String? trialToken}) async {
     _lastError = null;
     try {
       final res = await http
           .post(
             Uri.parse('$apiBase/api/trial'),
             headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({'telegramId': telegramId}),
+            body: jsonEncode({
+              'telegramId': telegramId,
+              if (trialToken != null && trialToken.isNotEmpty)
+                'trialToken': trialToken,
+            }),
           )
           .timeout(const Duration(seconds: 15));
       final data = jsonDecode(res.body) as Map<String, dynamic>;

@@ -169,6 +169,8 @@ jobs:
           done
       - name: iOS configuration and signing tests
         run: python3 -m unittest discover -s scripts/ios/tests -v
+      - name: Overlay signing patch tests
+        run: python3 -m unittest discover -s scripts/tests -v
       - name: Pins are valid and referenced
         run: |
           set -euo pipefail
@@ -242,3 +244,34 @@ jobs:
           check xjasonlyu/tun2socks "$T2S_LEG" tun2socks-windows-amd64.zip || rc=1
           check heiher/hev-socks5-tunnel "$HEV" hev-socks5-tunnel-win64.zip || rc=1
           exit $rc
+
+  xray-configs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: "3.35.7"
+          channel: stable
+      - run: flutter pub get
+      - name: Dump generated config matrix
+        env:
+          XRAY_MATRIX_DIR: ${{ runner.temp }}/xray-matrix
+        run: flutter test test/xray_config_matrix_test.dart
+      - name: Validate every config with the pinned Xray core
+        run: |
+          set -euo pipefail
+          TAG="$(python3 -c "import json;print(json.load(open('scripts/pins.json'))['xray'])")"
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o xray.zip "https://github.com/XTLS/Xray-core/releases/download/$TAG/Xray-linux-64.zip"
+          curl -fsSL -o xray.zip.dgst "https://github.com/XTLS/Xray-core/releases/download/$TAG/Xray-linux-64.zip.dgst"
+          EXPECTED="$(grep -i '^SHA2-256=' xray.zip.dgst | cut -d= -f2 | tr -d ' \r')"
+          echo "$EXPECTED  xray.zip" | sha256sum -c -
+          unzip -q xray.zip xray geoip.dat geosite.dat
+          chmod +x xray
+          fail=0
+          for cfg in xray-matrix/*.json; do
+            echo "== $cfg"
+            ./xray run -test -c "$cfg" || fail=1
+          done
+          exit "$fail"

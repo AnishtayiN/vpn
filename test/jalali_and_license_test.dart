@@ -46,6 +46,12 @@ void main() {
       expect(LicenseService.extractKey(text), 'VDRV-1234-ABCD-EF00');
     });
 
+    test('extracts 128-bit long key whole, not as a legacy prefix', () {
+      const key = 'VDRV-A1B2C3D4-E5F6A7B8-C9D0E1F2-A3B4C5D6';
+      expect(LicenseService.extractKey('key: $key ok'), key);
+      expect(LicenseService.extractKey(key.toLowerCase()), key);
+    });
+
     test('returns null for invalid strings', () {
       expect(LicenseService.extractKey(''), null);
       expect(LicenseService.extractKey(null), null);

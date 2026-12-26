@@ -203,6 +203,17 @@ jobs:
             echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android/.android-signing/voidrauvpn.jks
             export ANDROID_KEYSTORE_PATH="$GITHUB_WORKSPACE/android/.android-signing/voidrauvpn.jks"
           fi
+          # Phase 2.3 fail-closed: a release without the keystore would be
+          # debug-signed and break the in-app updater's signature pin for
+          # every installed user. Refuse to build instead.
+          if [ -z "${ANDROID_KEYSTORE_PATH:-}" ] || [ ! -s "$ANDROID_KEYSTORE_PATH" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64/PATH secret missing; refusing debug-signed release"
+            exit 1
+          fi
+          if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ]; then
+            echo "::error::ANDROID_KEYSTORE_PASSWORD secret missing; refusing release build"
+            exit 1
+          fi
           VER="${{ needs.version.outputs.version }}"
           SUFFIX="${{ matrix.suffix }}"
           flutter build apk --release \
@@ -232,6 +243,19 @@ jobs:
             cp build/app/outputs/bundle/release/app-release.aab \
               "release/VoidrauVPN-v${VER}-Android.aab"
           fi
+      - name: Verify APKs are release-signed (not debug)
+        run: |
+          set -euo pipefail
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)"
+          if [ -z "$APKSIGNER" ]; then echo "::error::apksigner not found"; exit 1; fi
+          for apk in release/*.apk; do
+            echo "== $apk"
+            "$APKSIGNER" verify --print-certs "$apk" | tee /tmp/certs.txt
+            if grep -qi "Android Debug" /tmp/certs.txt; then
+              echo "::error::$apk is DEBUG-signed; refusing to publish"
+              exit 1
+            fi
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-apk-${{ matrix.variant }}

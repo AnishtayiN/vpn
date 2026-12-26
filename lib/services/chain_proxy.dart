@@ -209,8 +209,32 @@ Map<String, dynamic> chainProxyOutbound(String link) {
   if (p.protocol == 'wireguard') return _wireGuardChain(p);
   if (p.protocol == 'hysteria2') return _hysteria2Chain(p);
 
-  final type = p['type'] ?? 'raw';
-  final security = p['security'];
+  // Normalise transport spelling (Phase 2.1): splithttp is xhttp's old
+  // name; http/h2 and kcp/mkcp are not supported by the pinned core and
+  // must fail here with a named error, not deep inside Xray at startup.
+  var type = (p['type'] ?? 'raw').toLowerCase();
+  if (type == 'splithttp') type = 'xhttp';
+  if (type == 'http' || type == 'h2' || type == 'kcp' || type == 'mkcp') {
+    throw FormatException(
+        'Unsupported transport "$type" in chain link (pinned Xray core '
+        'has no $type transport)');
+  }
+  final security = p['security']?.toLowerCase();
+  if (security != null &&
+      security.isNotEmpty &&
+      security != 'tls' &&
+      security != 'reality' &&
+      security != 'none') {
+    throw FormatException('Unsupported security "$security" in chain link');
+  }
+  // Required credentials: fail with the missing field named instead of
+  // emitting JSON nulls the core rejects opaquely.
+  String require(String? v, String field) {
+    if (v == null || v.isEmpty) {
+      throw FormatException('Chain link is missing required $field');
+    }
+    return v;
+  }
   final streamSettings = <String, dynamic>{
     'network': type,
     ..._transport(type, p),
@@ -226,8 +250,8 @@ Map<String, dynamic> chainProxyOutbound(String link) {
     if (security == 'reality')
       'realitySettings': {
         'serverName': p['sni'] ?? p.server,
-        'publicKey': p['pbk'],
-        'shortId': p['sid'],
+        'publicKey': require(p['pbk'], 'pbk (Reality public key)'),
+        if (p['sid'] != null) 'shortId': p['sid'],
         if (p['fp'] != null) 'fingerprint': p['fp'],
       },
   };
@@ -236,26 +260,26 @@ Map<String, dynamic> chainProxyOutbound(String link) {
     'shadowsocks' => {
         'address': p.server,
         'port': p.port,
-        'method': p['method'],
-        'password': p['password'],
+        'method': require(p['method'], 'method (Shadowsocks cipher)'),
+        'password': require(p['password'], 'password'),
       },
     'vless' => {
         'address': p.server,
         'port': p.port,
-        'id': p['uuid'],
+        'id': require(p['uuid'], 'uuid'),
         'encryption': p['encryption'] ?? 'none',
-        'flow': p['flow'],
+        if (p['flow'] != null) 'flow': p['flow'],
       },
     'vmess' => {
         'address': p.server,
         'port': p.port,
-        'id': p['uuid'],
+        'id': require(p['uuid'], 'uuid'),
         'security': 'auto',
       },
     'trojan' => {
         'address': p.server,
         'port': p.port,
-        'password': p['password'],
+        'password': require(p['password'], 'password'),
       },
     'socks' => {
         'address': p.server,
@@ -304,7 +328,7 @@ Map<String, dynamic> _transport(String type, ProxyUri p) {
                   'type': 'http',
                   'request': {
                     'headers': {
-                      'Host': host?.split(','),
+                      if (host != null) 'Host': host.split(','),
                       'Accept-Encoding': ['gzip, deflate'],
                       'Connection': ['keep-alive'],
                       'Pragma': ['no-cache'],
@@ -319,24 +343,27 @@ Map<String, dynamic> _transport(String type, ProxyUri p) {
       };
     case 'ws':
       return {
-        'wsSettings': {'host': host, 'path': path},
+        'wsSettings': {if (host != null) 'host': host, 'path': path},
       };
     case 'httpupgrade':
       return {
-        'httpupgradeSettings': {'host': host, 'path': path},
+        'httpupgradeSettings': {
+          if (host != null) 'host': host,
+          'path': path
+        },
       };
     case 'grpc':
       return {
         'grpcSettings': {
-          'authority': p['authority'],
+          if (p['authority'] != null) 'authority': p['authority'],
           'multiMode': p['mode'] == 'multi',
-          'serviceName': p['serviceName'],
+          if (p['serviceName'] != null) 'serviceName': p['serviceName'],
         },
       };
     case 'xhttp':
       return {
         'xhttpSettings': {
-          'host': host,
+          if (host != null) 'host': host,
           'path': path,
           'mode': p['mode'] ?? 'auto',
         },
@@ -347,13 +374,35 @@ Map<String, dynamic> _transport(String type, ProxyUri p) {
 }
 
 Map<String, dynamic> _hysteria2Chain(ProxyUri p) {
+  final auth = p['auth'];
+  if (auth == null || auth.isEmpty) {
+    throw const FormatException('Hysteria2 link is missing required auth');
+  }
   final masks = <Map<String, dynamic>>[];
+  // Salamander obfs is a finalmask UDP mask, NOT a hysteriaSettings field
+  // (the core silently drops unknown fields there, so the link negotiated
+  // plain QUIC and never connected). First mask is innermost.
+  final obfs = p['obfs']?.toLowerCase();
+  if (obfs != null && obfs.isNotEmpty && obfs != 'none') {
+    if (obfs != 'salamander') {
+      throw FormatException('Unsupported Hysteria2 obfs "$obfs"');
+    }
+    final obfsPassword = p['obfs-password'];
+    if (obfsPassword == null || obfsPassword.isEmpty) {
+      throw const FormatException(
+          'Hysteria2 salamander link is missing obfs-password');
+    }
+    masks.add({
+      'type': 'salamander',
+      'settings': {'password': obfsPassword},
+    });
+  }
   final mport = p['mport'];
   if (mport != null && mport.isNotEmpty) {
     masks.add({
       'type': 'udphop',
       'settings': {
-        'mode': 'intervalRemote,intervalLocal',
+        'mode': 'intervalremote,intervallocal',
         'remotePorts': mport,
       },
     });
@@ -365,9 +414,7 @@ Map<String, dynamic> _hysteria2Chain(ProxyUri p) {
       'network': 'hysteria',
       'hysteriaSettings': {
         'version': 2,
-        'auth': p['auth'],
-        if (p['obfs'] == 'salamander')
-          'obfsPassword': p['obfs-password'],
+        'auth': auth,
       },
       'security': 'tls',
       'tlsSettings': {

@@ -230,12 +230,20 @@ def patch_android_gradle() -> None:
             text = text.replace("buildTypes {", signing_kts.strip("\n") + "\n\n    buildTypes {", 1)
             # Point the release build type at the env-driven config, falling back
             # to debug when ANDROID_KEYSTORE_PATH isn't set.
-            text = text.replace(
-                "signingConfig = signingConfigs.debug",
-                """signingConfig = if (signingConfigs.findByName("release") != null)
-                signingConfigs.getByName("release") else signingConfigs.getByName("debug")""",
-                1,
-            )
+            replacement = """signingConfig = if (signingConfigs.findByName("release") != null)
+                signingConfigs.getByName("release") else signingConfigs.getByName("debug")"""
+            # Flutter 3.35.7 KTS templates write getByName("debug"); older
+            # ones write signingConfigs.debug. Handle both — a silent no-op
+            # here ships a debug-signed "release" APK (Phase 2.3).
+            for needle in ('signingConfig = signingConfigs.getByName("debug")',
+                           "signingConfig = signingConfigs.debug"):
+                if needle in text:
+                    text = text.replace(needle, replacement, 1)
+                    break
+            else:
+                raise SystemExit(
+                    "apply_overlays: no debug signingConfig found in KTS gradle; "
+                    "refusing to continue (release would be debug-signed)")
         else:
             text = text.replace("buildTypes {", signing_groovy.strip("\n") + "\n\n    buildTypes {", 1)
             # Use the release config when the keystore env is set, else debug.
@@ -252,7 +260,15 @@ def patch_android_gradle() -> None:
                     'signingConfig signingConfigs.findByName("release") ?: signingConfigs.debug',
                     1,
                 )
+            if 'findByName("release")' not in replaced:
+                raise SystemExit(
+                    "apply_overlays: no debug signingConfig found in Groovy gradle; "
+                    "refusing to continue (release would be debug-signed)")
             text = replaced
+        if "ANDROID_KEYSTORE_PATH" not in text:
+            raise SystemExit(
+                "apply_overlays: signingConfigs insert failed (no buildTypes?); "
+                "refusing to continue")
 
     # Xray core: the .aar built by scripts/build_xray.sh must be declared
     # as a dependency, or Gradle never puts it on the compile classpath

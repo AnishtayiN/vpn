@@ -33,6 +33,15 @@ class ContractTests(unittest.TestCase):
         allowed = set(re.findall(r'"(AETHER_[A-Z0-9_]+)"', swift))
         self.assertTrue(keys <= allowed, f'Swift validator is missing: {keys - allowed}')
 
+    def test_hev_stack_covers_splice_buffer(self):
+        # Upstream rule (mirrored on Android): the TCP splice buffer lives on
+        # the worker stack, so stack >= tcp-buffer + 20480 or the extension
+        # dies with a native stack overflow under load.
+        swift = (ROOT / 'overlays/ios/PacketTunnel/PacketTunnelProvider.swift').read_text()
+        stack = int(re.search(r'task-stack-size: (\d+)', swift).group(1))
+        buf = int(re.search(r'tcp-buffer-size: (\d+)', swift).group(1))
+        self.assertGreaterEqual(stack, buf + 20480)
+
     def test_native_sources_are_revision_pinned(self):
         pins = json.loads((ROOT / 'scripts/pins.json').read_text())
         for key in ('ios_aether_revision', 'ios_hev_revision'):
