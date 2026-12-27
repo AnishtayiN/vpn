@@ -86,7 +86,7 @@ jobs:
         continue-on-error: true
         # TODO(Phase 8): SHA-pin once the v2.8.1 release commit is verified;
         # do not pin an unverified SHA.
-        uses: google/osv-scanner-action@v2.8.1
+        uses: google/osv-scanner-action/osv-scanner-action@v2.8.1
         with:
           scan-args: |-
             --lockfile=pubspec.lock
