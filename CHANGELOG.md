@@ -1,5 +1,20 @@
 # CHANGELOG — VoidrauVPN
 
+## v1.10.2: کارت آمار زنده / Live stats dashboard
+
+- کارت آمار اتصال (مدت اتصال، سرعت و مجموع آپلود/دانلود) دیگر منتظر
+  پاسخ «آی‌پی خروجی» نمی‌ماند و از لحظهٔ وصل‌شدن موتور زنده است؛
+  آی‌پی خروجی هر وقت رسید پر می‌شود.
+- اگر پاسخ آی‌پی خروجی از راه Psiphon نرسد ولی ترافیک واقعاً رد
+  شود، اتصال سالم دیگر قطع نمی‌شود و جست‌وجوی آی‌پی در پس‌زمینه
+  ادامه پیدا می‌کند.
+- The connected stats card (duration, rate, upload/download totals)
+  no longer waits for the exit-IP lookup: it is live from the moment
+  the engine connects, and the exit IP fills in when it arrives.
+- A missing exit-IP answer through Psiphon no longer tears down a
+  healthy tunnel when traffic is proven to flow; the lookup keeps
+  retrying in the background.
+
 ## v1.10.1: هستهٔ Aether 2.5.0 / Aether core 2.5.0
 
 - هستهٔ تونل برای اندروید ۱۰ به بالا و ویندوز به Aether v2.5.0 به‌روز شد
