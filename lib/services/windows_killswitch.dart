@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import 'app_log.dart';
+
 /// Windows kill switch ("Fail closed" in the UI): when the tunnel drops
 /// unexpectedly, device traffic must stop — not fall back to the raw line
 /// while the watchdog reconnects.
@@ -340,14 +342,18 @@ class WindowsKillSwitch {
                     '${e.key}': '${e.value}',
               };
             }
-          } catch (_) {}
+          } catch (e) {
+            AppLog.report('killswitch.readSnapshot', e);
+          }
         } else if (KillSwitchPlan.parseFirewallPolicy(saved) != null ||
             saved == KillSwitchPlan.defaultPolicy ||
             saved == KillSwitchPlan.blockPolicy) {
           restore = saved;
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('killswitch.loadSnapshot', e);
+    }
     if (!_engaged && !hadSnapshot) return;
     // A crashed run may have added more allow rules than this process
     // knows about; the count from the snapshot era is unknowable, so

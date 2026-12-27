@@ -37,15 +37,26 @@ class WarpAccount {
         'reserved': reserved,
       };
 
+  /// Exactly three bytes, each 0–255; anything else (wrong length, a
+  /// non-number, 256, -1, a fraction) is not a reserved value the core
+  /// can use, so it falls back to zeros instead of being truncated into
+  /// a different account identity (Phase 5.14).
+  static List<int> validReserved(Object? raw) {
+    if (raw is! List || raw.length != 3) return const [0, 0, 0];
+    final out = <int>[];
+    for (final e in raw) {
+      if (e is! int || e < 0 || e > 255) return const [0, 0, 0];
+      out.add(e);
+    }
+    return out;
+  }
+
   static WarpAccount? fromJson(Map<String, dynamic> json) {
-    final reserved = json['reserved'];
     final a = WarpAccount(
       privateKey: '${json['privateKey'] ?? ''}',
       publicKey: '${json['publicKey'] ?? ''}',
       ipv6: '${json['ipv6'] ?? ''}',
-      reserved: reserved is List && reserved.length == 3
-          ? reserved.whereType<num>().map((e) => e.toInt()).toList()
-          : const [0, 0, 0],
+      reserved: validReserved(json['reserved']),
     );
     return a.privateKey.isEmpty || a.publicKey.isEmpty || a.ipv6.isEmpty
         ? null
@@ -55,7 +66,12 @@ class WarpAccount {
   /// WARP's base64 client_id as WireGuard reserved bytes.
   static List<int> reservedFromClientId(String clientId) {
     try {
-      final bytes = base64.decode(clientId);
+      // URL-safe alphabet and missing padding are both seen in the wild.
+      var text = clientId.trim().replaceAll('-', '+').replaceAll('_', '/');
+      final pad = text.length % 4;
+      if (pad == 1) return const [0, 0, 0];
+      if (pad > 0) text += '=' * (4 - pad);
+      final bytes = base64.decode(text);
       return bytes.length == 3 ? bytes.toList() : const [0, 0, 0];
     } on FormatException {
       return const [0, 0, 0];
@@ -153,15 +169,19 @@ class WarpRegistrar {
   /// are used.
   static List<String> offeredEndpoints(Object? endpoint) {
     if (endpoint is! Map) return const [];
-    final ports =
-        (endpoint['ports'] as List?)?.whereType<int>().toList() ??
-            const [2408];
+    final ports = (endpoint['ports'] as List?)
+            ?.whereType<int>()
+            .where((port) => port >= 1 && port <= 65535)
+            .toList() ??
+        const [2408];
     // "162.159.192.4:0" / "[2606:4700:d0::a29f:c004]:0": the port is left to
     // the client.
     String? address(Object? v) {
-      final s = v is String ? v : null;
+      final s = v is String ? v.trim() : null;
       if (s == null || s.isEmpty) return null;
-      return s.substring(0, s.lastIndexOf(':'));
+      final colon = s.lastIndexOf(':');
+      if (colon <= 0) return null;
+      return s.substring(0, colon);
     }
 
     final ips = <String?>[
@@ -176,6 +196,17 @@ class WarpRegistrar {
 }
 
 /// Curve25519 key pair, generated the same way as `xray wg` (RFC 7748 X25519).
+///
+/// Phase 5.14 deferral: replacing this ladder with the vetted
+/// `cryptography` package needs that package added to pubspec *and* the
+/// lockfile re-resolved with Flutter, which the machine this change was
+/// written on does not have — adding the dependency blind would risk a
+/// broken resolve in CI. The BigInt ladder is not constant-time, but its
+/// only inputs are this device's own freshly generated private key and
+/// the fixed base point (public-key derivation, never a DH against a
+/// peer-supplied value), so there is no attacker-controlled scalar to
+/// time. Revisit when the lockfile can be regenerated; keep the RFC 7748
+/// vectors in the tests either way.
 class X25519KeyPair {
   final String privateKey;
   final String publicKey;
@@ -194,8 +225,13 @@ class X25519KeyPair {
   }
 
   /// Public key for a base64 private key.
-  static String publicKeyOf(String privateKey) =>
-      base64.encode(x25519Base(base64.decode(privateKey)));
+  static String publicKeyOf(String privateKey) {
+    final bytes = base64.decode(privateKey.trim());
+    if (bytes.length != 32) {
+      throw const FormatException('WireGuard private key must be 32 bytes');
+    }
+    return base64.encode(x25519Base(bytes));
+  }
 
   static void _clamp(Uint8List k) {
     k[0] &= 248;
@@ -211,6 +247,14 @@ class X25519KeyPair {
       x25519(scalar, [9, ...List.filled(31, 0)]);
 
   static Uint8List x25519(List<int> scalar, List<int> uBytes) {
+    if (scalar.length != 32 || uBytes.length != 32) {
+      throw ArgumentError(
+          'X25519 needs a 32-byte scalar and a 32-byte u-coordinate');
+    }
+    if (scalar.any((b) => b < 0 || b > 255) ||
+        uBytes.any((b) => b < 0 || b > 255)) {
+      throw ArgumentError('X25519 inputs must be bytes (0-255)');
+    }
     final k = Uint8List.fromList(scalar);
     _clamp(k);
     final kn = _decodeLE(k);

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'models/settings.dart';
+import 'services/elevated_handshake.dart';
 import 'services/vpn_controller.dart';
 import 'theme/voidrau_theme.dart';
 import 'ui/home_shell.dart';
@@ -13,8 +14,11 @@ import 'ui/pages/force_update_page.dart';
 import 'services/license_service.dart';
 import 'ui/pages/license_gate_page.dart';
 
-void main() {
+void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
+  // Elevated relaunch handshake (Phase 5.12): if a non-elevated instance
+  // relaunched us through UAC, tell it we are up so it may exit.
+  ElevatedHandshake.signalReady(args);
   LicenseRegistry.addLicense(() async* {
     yield LicenseEntryWithLineBreaks(
       const ['Aether'],

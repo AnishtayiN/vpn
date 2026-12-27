@@ -274,7 +274,10 @@ Map<String, dynamic> chainProxyOutbound(String link) {
         'address': p.server,
         'port': p.port,
         'id': require(p['uuid'], 'uuid'),
-        'security': 'auto',
+        // The link's own cipher (`scy`) and alterId (`aid`), validated:
+        // an unknown cipher must fail here with its name, not inside Xray.
+        'security': _vmessCipher(p),
+        'alterId': int.tryParse(p['aid'] ?? '0') ?? 0,
       },
     'trojan' => {
         'address': p.server,
@@ -302,6 +305,16 @@ Map<String, dynamic> chainProxyOutbound(String link) {
     'streamSettings': streamSettings,
     'tag': 'exit',
   };
+}
+
+/// The VMess cipher a link asks for (`scy`), defaulting to `auto`.
+String _vmessCipher(ProxyUri p) {
+  final scy = (p['scy'] ?? p['cipher'] ?? 'auto').toLowerCase();
+  const allowed = {'auto', 'aes-128-gcm', 'chacha20-poly1305', 'none', 'zero'};
+  if (!allowed.contains(scy)) {
+    throw FormatException('Unsupported VMess cipher "$scy" in chain link');
+  }
+  return scy;
 }
 
 /// The link's certificate checks: pcs (pinned SHA-256 hashes) and vcn (names

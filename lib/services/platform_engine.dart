@@ -7,8 +7,10 @@ import 'package:path/path.dart' as p;
 
 import '../models/engine_state.dart';
 import '../models/settings.dart';
+import 'app_log.dart';
 import 'async_lock.dart';
 import 'core_args.dart';
+import 'elevated_handshake.dart';
 import 'remote_config.dart';
 import 'socks_probe.dart';
 import 'split.dart';
@@ -386,11 +388,30 @@ class WindowsEngine {
   /// Relaunches VoidrauVPN through the UAC prompt and closes this instance, so
   /// "run as Administrator for full VPN" is one tap instead of: find the exe,
   /// close the app, right-click, run as administrator, connect again.
+  ///
+  /// Handshake first (Phase 5.12): the elevated instance is passed a
+  /// ready-file path and writes it as its first act in `main()`; this
+  /// instance stops and exits only once that signal arrives. A declined
+  /// UAC prompt, a PowerShell failure, or an elevated build that never
+  /// starts therefore leaves this instance alive and usable instead of
+  /// exiting into nothing.
   Future<bool> restartElevated() async {
     final exe = Platform.resolvedExecutable;
-    final script = "Start-Process -FilePath '${exe.replaceAll("'", "''")}' -Verb RunAs";
+    final readyFile = File(p.join(
+      runtimeDir,
+      'elevated-ready-$pid-${DateTime.now().microsecondsSinceEpoch}.txt',
+    ));
     try {
-      final r = await Process.run('powershell', [
+      if (await readyFile.exists()) await readyFile.delete();
+    } catch (_) {
+      // A stale signal file would be a false handshake; a unique name
+      // per attempt already makes that vanishingly unlikely.
+    }
+    String psQuote(String v) => "'${v.replaceAll("'", "''")}'";
+    final script = 'Start-Process -FilePath ${psQuote(exe)} -Verb RunAs '
+        '-ArgumentList ${psQuote('${ElevatedHandshake.argPrefix}${readyFile.path}')}';
+    try {
+      final proc = await Process.start('powershell', [
         '-NoProfile',
         '-NonInteractive',
         '-ExecutionPolicy',
@@ -398,16 +419,44 @@ class WindowsEngine {
         '-Command',
         script,
       ]);
-      if (r.exitCode != 0) {
-        _logLine('elevation refused or failed: ${r.stderr}'.trim());
+      // Drain both pipes so a chatty PowerShell cannot block on a full
+      // buffer while the UAC prompt waits for the user.
+      final stderr = StringBuffer();
+      final drained = Future.wait([
+        proc.stdout.drain<void>(),
+        proc.stderr
+            .transform(utf8.decoder)
+            .listen(stderr.write)
+            .asFuture<void>(),
+      ]);
+      int code;
+      try {
+        // Generous: the user may take a while over the UAC prompt.
+        code = await proc.exitCode.timeout(const Duration(minutes: 3));
+      } on TimeoutException {
+        proc.kill();
+        _logLine('elevation timed out waiting for the UAC prompt');
+        return false;
+      }
+      await drained;
+      if (code != 0) {
+        _logLine('elevation refused or failed: $stderr'.trim());
         return false;
       }
     } catch (e) {
       _logLine('elevation refused or failed: $e');
       return false;
     }
-    // The elevated instance is coming up: leave the network exactly as we
-    // found it and get out of its way (it needs the SOCKS port).
+    final ready = await ElevatedHandshake.waitForReady(readyFile);
+    try {
+      if (await readyFile.exists()) await readyFile.delete();
+    } catch (_) {}
+    if (!ready) {
+      _logLine('elevated instance did not signal readiness — staying open');
+      return false;
+    }
+    // The elevated instance is up: leave the network exactly as we found
+    // it and get out of its way (it needs the SOCKS port).
     await stop();
     await Future<void>.delayed(const Duration(milliseconds: 400));
     exit(0);
@@ -828,7 +877,9 @@ class WindowsEngine {
       try {
         rawIp = (await SocksProbe.rawInfo()).ip;
         _logLine('raw line address: $rawIp');
-      } catch (_) {}
+      } catch (e) {
+        AppLog.report('engine.rawInfo', e);
+      }
     }
 
     final ok = await _startTun(exeDir, settings);
@@ -1049,7 +1100,9 @@ class WindowsEngine {
     String? tunnelIp;
     try {
       tunnelIp = (await SocksProbe.exitInfo(port: _devicePort)).ip;
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('engine.exitInfo', e);
+    }
     final decision = EgressGate.decide(
       mode: gateCfg.mode,
       deviceIp: deviceIp,
@@ -1156,7 +1209,9 @@ class WindowsEngine {
       for (final a in addrs) {
         if (a.type == InternetAddressType.IPv4) return a.address;
       }
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('engine.dnsLookup', e);
+    }
     return null;
   }
 
@@ -1422,7 +1477,9 @@ class WindowsEngine {
           ids[d.name.toLowerCase()] = d.instanceId;
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('engine.pnpDevices', e);
+    }
     for (final a in stale) {
       final id = ids[a.name.toLowerCase()];
       if (id != null) {
@@ -1461,7 +1518,9 @@ class WindowsEngine {
   Future<void> _flushDns() async {
     try {
       await Process.run('ipconfig', ['/flushdns']);
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('engine.flushDns', e);
+    }
   }
 
   Future<List<NetInterface>> _interfaces() async {
@@ -1973,7 +2032,9 @@ class WindowsEngine {
           'interface', 'ipv6', 'set', 'address',
           'interface=$tunIndex', 'address=fc00::1',
         ]);
-      } catch (_) {}
+      } catch (e) {
+        AppLog.report('engine.netshIpv6Address', e);
+      }
     }
     try {
       final r = await Process.run('netsh', [
@@ -2206,7 +2267,9 @@ class WindowsEngine {
             'interface', 'ipv6', 'delete', 'route',
             'prefix=::/0', 'interface=$tunIndex',
           ]);
-        } catch (_) {}
+        } catch (e) {
+          AppLog.report('engine.netshIpv6Route', e);
+        }
       }
     }
     await _removeTunDefaultRoute();

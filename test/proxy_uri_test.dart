@@ -279,16 +279,16 @@ void main() {
       );
     });
 
-    test('vmess with a non-numeric port yields port 0, not a crash', () {
+    test('vmess with a non-numeric port is rejected', () {
       final json = jsonEncode({
         'add': 'example.com',
         'port': 'notaport',
         'id': '11111111-2222-4333-8444-555555555555',
       });
-      final p = ProxyUri.parse(
-          'vmess://${base64Encode(utf8.encode(json))}');
-      expect(p.port, 0);
-      expect(p.server, 'example.com');
+      expect(
+        () => ProxyUri.parse('vmess://${base64Encode(utf8.encode(json))}'),
+        throwsA(isA<FormatException>()),
+      );
     });
   });
 

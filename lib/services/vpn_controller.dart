@@ -11,6 +11,7 @@ import '../data/countries.dart';
 import '../l10n/strings.dart';
 import '../models/engine_state.dart';
 import '../models/settings.dart';
+import 'app_log.dart';
 import 'core_args.dart';
 import 'core_errors.dart';
 import 'core_update.dart';
@@ -35,7 +36,11 @@ import 'xray_engine.dart';
 typedef Dial = ({String endpoint, String protocol});
 
 class VpnController extends ChangeNotifier {
-  VpnController();
+  VpnController() {
+    // Deep services report swallowed failures here (Phase 5.19) so they
+    // land in the Diagnostics log instead of vanishing.
+    AppLog.sink = _log;
+  }
 
   final engine = PlatformEngine();
   final updates = UpdateService();
@@ -442,6 +447,11 @@ class VpnController extends ChangeNotifier {
       _log('settings were corrupt — reset to defaults');
       await prefs.remove('settings');
     }
+    // Chain-proxy secrets migration/hydration, exactly once at boot
+    // (Phase 5.4) — fromJson is a pure parse now.
+    if (settings.xrayChainProxies.isNotEmpty) {
+      unawaited(VpnSettings.migrateChainProxiesOnLoad(settings));
+    }
     if (Platform.isIOS) IosPolicy.normalize(settings);
     // Xray runs on Android and Windows; iOS has no Xray build, so a stale
     // xrayMode stored on another device must never survive there.
@@ -548,7 +558,18 @@ class VpnController extends ChangeNotifier {
     // settings blob is saved — the blob itself only ever holds the
     // non-secret descriptors (see ChainProxy.toJson). Removed proxies'
     // secrets are pruned at the same time.
-    await VpnSettings.saveChainSecrets(settings.xrayChainProxies);
+    final failedSecrets =
+        await VpnSettings.saveChainSecrets(settings.xrayChainProxies);
+    if (failedSecrets.isNotEmpty) {
+      // Writing the stripped blob now would silently drop those proxy
+      // credentials on the next launch (Phase 5.19). Keep the old blob,
+      // tell the user, and let a later persist retry.
+      _log('persist aborted: secure storage refused '
+          '${failedSecrets.length} chain-proxy link(s)');
+      toast = s.chainSecretSaveFailed;
+      notifyListeners();
+      return;
+    }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('settings', jsonEncode(settings.toJson()));
     await engine.saveNativePrefs(settings);
@@ -765,11 +786,26 @@ class VpnController extends ChangeNotifier {
         }
       }
       map[version] = notes;
-      while (map.length > 4) {
-        map.remove(map.keys.first);
-      }
-      await prefs.setString(_whatsNewNotesKey, jsonEncode(map));
-    } catch (_) {}
+      final pruned = pruneReleaseNotes(map);
+      await prefs.setString(_whatsNewNotesKey, jsonEncode(pruned));
+    } catch (e) {
+      AppLog.report('controller.storeReleaseNotes', e);
+    }
+  }
+
+  /// Keeps the [keep] highest semvers in a version→notes map (Phase
+  /// 5.8). Pruning by insertion order dropped the newest notes whenever
+  /// an older release was re-stored after a newer one. Pure, for tests.
+  static Map<String, String> pruneReleaseNotes(
+    Map<String, String> notes, {
+    int keep = 4,
+  }) {
+    if (notes.length <= keep) return Map.of(notes);
+    final versions = notes.keys.toList()
+      ..sort(UpdateService.compareVersions);
+    return {
+      for (final v in versions.sublist(versions.length - keep)) v: notes[v]!,
+    };
   }
 
   /// The changelog text for [version]: remote override first, then
@@ -787,7 +823,9 @@ class VpnController extends ChangeNotifier {
           return decoded[version] as String;
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('controller.notesFor', e);
+    }
     final info = update;
     if (info != null && info.latest == version) {
       return ReleaseNotes.userNotes(info.notes);
@@ -1041,7 +1079,11 @@ class VpnController extends ChangeNotifier {
     while (DateTime.now().isBefore(deadline) && !_stale(gen)) {
       await Future<void>.delayed(const Duration(seconds: 5));
       if (_stale(gen)) return null;
-      final exit = await _probeExit(gen);
+      // The probe draws from the same grace budget (Phase 5.7) instead
+      // of stacking its own 25 s on top of it.
+      final left = deadline.difference(DateTime.now());
+      if (left <= Duration.zero) return null;
+      final exit = await _probeExit(gen, budget: left);
       final cc = exit?.country ?? '';
       if (matchesExitFilter(cc, st)) return exit;
       _rememberRejected(cc);
@@ -1087,7 +1129,7 @@ class VpnController extends ChangeNotifier {
   Future<Dial?> _pinnedDial() async {
     if (!exitRuleEnforced) return null;
     if (settings.endpoint.trim().isNotEmpty) return null; // manual pin wins
-    final pin = await loadExitPin('');
+    final pin = await loadExitPin(await currentNetworkKind());
     if (pin == null) return null;
     _log('exit pin: reusing ${pin.protocol} gateway that gave ${pin.country}');
     return (endpoint: pin.endpoint, protocol: pin.protocol);
@@ -1469,12 +1511,19 @@ class VpnController extends ChangeNotifier {
   /// card). When no probe answers at all in 25 s, the whole exit is cleared
   /// so the hero shows "detecting" instead of the previous tunnel's exit.
   Future<({String ip, String country, String colo, int pingMs})?>
-      _probeExit(int gen) async {
+      _probeExit(int gen,
+          {Duration budget = const Duration(seconds: 25)}) async {
     ({String ip, String country, String colo, int pingMs})? last;
-    final deadline = DateTime.now().add(const Duration(seconds: 25));
+    final deadline = DateTime.now().add(budget);
     while (DateTime.now().isBefore(deadline) && !_stale(gen)) {
       try {
-        final exit = await SocksProbe.exitInfo(port: devicePort);
+        // Each attempt gets only the time left of the total budget
+        // (Phase 5.7): exitInfo's own stages used to overshoot the
+        // deadline by up to ~22 s.
+        final left = deadline.difference(DateTime.now());
+        if (left <= Duration.zero) break;
+        final exit =
+            await SocksProbe.exitInfo(port: devicePort, timeout: left);
         final cc = SocksProbe.countryCode(exit.country);
         last = (
           ip: exit.ip,
@@ -1483,8 +1532,14 @@ class VpnController extends ChangeNotifier {
           pingMs: exit.pingMs,
         );
         if (cc.isNotEmpty) break;
-      } catch (_) {}
-      await Future<void>.delayed(const Duration(milliseconds: 900));
+      } catch (e) {
+        AppLog.report('controller.probeExit', e);
+      }
+      final wait = deadline.difference(DateTime.now());
+      if (wait <= Duration.zero) break;
+      await Future<void>.delayed(wait < const Duration(milliseconds: 900)
+          ? wait
+          : const Duration(milliseconds: 900));
     }
     if (last == null) {
       _setGen(gen, snapshot.copyWith(clearExit: true));
@@ -1838,6 +1893,7 @@ class VpnController extends ChangeNotifier {
   Future<void> disconnectXray() => _claimTeardown(_disconnectXray);
 
   Future<void> _disconnectXray() async {
+    unawaited(countryPings.flush());
     _wantUp = false;
     _userDisconnect = true;
     _watchdogTimer?.cancel();
@@ -1859,6 +1915,7 @@ class VpnController extends ChangeNotifier {
   Future<void> disconnect() => _claimTeardown(_disconnect);
 
   Future<void> _disconnect() async {
+    unawaited(countryPings.flush());
     _wantUp = false;
     _userDisconnect = true;
     _watchdogTries = 0;
@@ -1966,7 +2023,9 @@ class VpnController extends ChangeNotifier {
         if (msg.isNotEmpty && msg != snapshot.message) {
           _setGen(gen, snapshot.copyWith(message: msg));
         }
-      } catch (_) {}
+      } catch (e) {
+        AppLog.report('controller.statusPoll', e);
+      }
       if (Platform.isWindows) {
         final win = WindowsEngine.instance;
         if (win.phase == EnginePhase.connected) {
@@ -2083,9 +2142,17 @@ class VpnController extends ChangeNotifier {
         uploadBytes: up,
         endpoint: endpoint.isEmpty ? snapshot.endpoint : endpoint,
       ));
-      rate.update(down, up);
-    } catch (_) {
+      // One counter domain per platform (Phase 5.3): on Windows the
+      // core's --stats lines (see _log) are the meter's only source and
+      // this poll — which reads the same counters back out of the
+      // engine at a different cadence — must not feed it a second time.
+      // Elsewhere the bridge/status counters are the only source.
+      if (!Platform.isWindows) {
+        rate.update(down, up, source: 'bridge-counters');
+      }
+    } catch (e) {
       // Status is best-effort: a single failed poll never stops the meter.
+      AppLog.report('controller.readCounters', e);
     }
   }
 
@@ -2337,11 +2404,13 @@ class VpnController extends ChangeNotifier {
   }
 
   void _log(String line) {
+    if (_disposed) return;
     // The core's own counters arrive as log lines on Windows (AETHER_STATS),
     // and they are the only byte source there.
     final counters = CoreStats.parse(line);
-    if (counters != null) {
-      rate.update(counters.downBytes, counters.upBytes);
+    if (counters != null && Platform.isWindows) {
+      rate.update(counters.downBytes, counters.upBytes,
+          source: 'core-stats');
       _set(snapshot.copyWith(
         downloadBytes: counters.downBytes,
         uploadBytes: counters.upBytes,

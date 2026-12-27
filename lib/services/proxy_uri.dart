@@ -75,8 +75,12 @@ class ProxyUri {
           (query >= 0 ? body.substring(query) : '');
     }
 
+    body = _encodeUserInfo(body);
     final uri = Uri.parse('$scheme://$body');
-    if (uri.host.isEmpty || !uri.hasPort) {
+    if (uri.host.isEmpty ||
+        !uri.hasPort ||
+        uri.port < 1 ||
+        uri.port > 65535) {
       throw const FormatException('Link is missing host or port');
     }
 
@@ -141,13 +145,44 @@ class ProxyUri {
     );
   }
 
+  /// Percent-encodes the base64 characters `/` and `=` (and `+`) inside the
+  /// userinfo, so a WireGuard private key or a base64 shadowsocks credential
+  /// containing them cannot terminate the URI authority early and turn the
+  /// rest of the key into a path. The split is at the *last* `@` before the
+  /// query, so an unencoded `@` inside a password survives too. Already
+  /// percent-encoded userinfo is untouched (`%2F` carries no raw `/`).
+  static String _encodeUserInfo(String body) {
+    final query = body.indexOf('?');
+    final authority = query >= 0 ? body.substring(0, query) : body;
+    final at = authority.lastIndexOf('@');
+    if (at <= 0) return body;
+    // Only when what follows the last `@` really is host:port (a path may
+    // follow it): otherwise the `@` belongs to a path, not to userinfo.
+    final hostPort = authority.substring(at + 1).split('/').first;
+    if (!RegExp(r':\d+$').hasMatch(hostPort)) return body;
+    final userInfo = authority
+        .substring(0, at)
+        .replaceAll('/', '%2F')
+        .replaceAll('=', '%3D')
+        .replaceAll('+', '%2B');
+    return userInfo + body.substring(at);
+  }
+
   static ProxyUri _parseVmess(String body, String remark) {
     final json = jsonDecode(decodeBase64Loose(body)) as Map<String, dynamic>;
     String s(String k) => json[k]?.toString() ?? '';
+    final port = int.tryParse(s('port')) ?? 0;
+    if (s('add').isEmpty || port < 1 || port > 65535) {
+      throw const FormatException('VMess link is missing host or port');
+    }
+    final aid = s('aid');
+    if (aid.isNotEmpty && (int.tryParse(aid) ?? -1) < 0) {
+      throw const FormatException('VMess link has an invalid alterId');
+    }
     return ProxyUri(
       protocol: 'vmess',
       server: s('add'),
-      port: int.tryParse(s('port')) ?? 0,
+      port: port,
       remark: remark.isNotEmpty ? remark : s('ps'),
       params: {
         'uuid': s('id'),
@@ -163,6 +198,12 @@ class ProxyUri {
         'alpn': s('alpn'),
         'pcs': s('pcs'),
         'vcn': s('vcn'),
+        // alterId (`aid`) and the VMess cipher (`scy`) used to be dropped,
+        // so a link asking for a non-default cipher silently ran `auto`.
+        'aid': aid,
+        'alterId': aid,
+        'scy': s('scy'),
+        'cipher': s('scy'),
       },
     );
   }

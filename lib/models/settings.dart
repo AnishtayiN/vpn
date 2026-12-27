@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../services/app_log.dart';
 import '../services/proxy_uri.dart';
 
 enum ConnectionMode { vpn, proxy }
@@ -754,15 +755,36 @@ class VpnSettings {
   /// proxy id) and deletes the stored secrets of proxies that are no
   /// longer in the list. Called by `VpnController.persist()` before the
   /// stripped settings JSON is written, so adding a proxy saves its
-  /// secret and removing one does not leave the secret behind. Never
-  /// throws: secure storage may be unavailable (no keystore, unit tests)
-  /// and that must never break saving the rest of the settings.
-  static Future<void> saveChainSecrets(List<ChainProxy> proxies) async {
+  /// secret and removing one does not leave the secret behind.
+  ///
+  /// Returns the ids whose link could NOT be stored (and was not already
+  /// stored verbatim). The caller must not then write the stripped blob:
+  /// the blob carries no link, so saving it would silently drop the
+  /// user's proxy credentials on the next launch (Phase 5.19). Failures
+  /// are also reported to [AppLog] — never with the link itself.
+  static Future<List<String>> saveChainSecrets(
+      List<ChainProxy> proxies) async {
+    final failed = <String>[];
     for (final p in proxies) {
       if (p.link.isEmpty) continue;
       try {
         await _chainStorage.write(key: _chainSecretKey(p.id), value: p.link);
-      } catch (_) {}
+      } catch (e) {
+        // A transient write failure is harmless when the same link is
+        // already stored; only a link that is nowhere safe is a failure.
+        var stored = false;
+        try {
+          stored =
+              await _chainStorage.read(key: _chainSecretKey(p.id)) == p.link;
+        } catch (_) {
+          stored = false;
+        }
+        if (!stored) {
+          failed.add(p.id);
+          AppLog.report(
+              'settings.saveChainSecrets(${p.id})', e.runtimeType);
+        }
+      }
     }
     try {
       final all = await _chainStorage.readAll();
@@ -771,10 +793,15 @@ class VpnSettings {
         if (key.startsWith(_chainSecretPrefix) && !keep.contains(key)) {
           try {
             await _chainStorage.delete(key: key);
-          } catch (_) {}
+          } catch (e) {
+            AppLog.report('settings.pruneChainSecret($key)', e.runtimeType);
+          }
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('settings.pruneChainSecrets', e.runtimeType);
+    }
+    return failed;
   }
 
   /// Fills in the in-memory links of proxies loaded from a new-format
@@ -799,21 +826,32 @@ class VpnSettings {
           );
           changed = true;
         }
-      } catch (_) {}
+      } catch (e) {
+        AppLog.report('settings.hydrateChainProxy(${p.id})', e.runtimeType);
+      }
     }
     return changed;
   }
 
-  /// Load migration for chain proxies (finding 8), run fire-and-forget
-  /// from [fromJson]: an old blob's raw links are moved into secure
+  /// Load migration for chain proxies (finding 8), run once from
+  /// `VpnController.boot()` — never from [fromJson], which must stay a
+  /// pure parse (Phase 5.4): an old blob's raw links are moved into secure
   /// storage, new-format proxies get their links hydrated, and the stored
   /// blob is re-saved in the stripped form — but only when the blob on
   /// disk is still the one that was loaded (same proxy ids in the same
   /// order), so a newer save is never clobbered. Never throws.
-  static Future<void> _migrateChainProxiesOnLoad(
+  static Future<void> migrateChainProxiesOnLoad(
       VpnSettings settings) async {
     try {
-      await saveChainSecrets(settings.xrayChainProxies);
+      final failed = await saveChainSecrets(settings.xrayChainProxies);
+      if (failed.isNotEmpty) {
+        // The raw links are still only in the stored blob: stripping it
+        // now would drop the credentials. Leave the blob untouched; the
+        // next boot retries the migration.
+        AppLog.report('settings.migrateChainProxies',
+            'secure storage refused ${failed.length} link(s); blob kept');
+        return;
+      }
       await hydrateChainProxies(settings);
       final prefs = await SharedPreferences.getInstance();
       final raw = prefs.getString('settings');
@@ -841,7 +879,9 @@ class VpnSettings {
       ];
       stored.remove('chainProxies');
       await prefs.setString('settings', jsonEncode(stored));
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('settings.migrateChainProxies', e.runtimeType);
+    }
   }
 
   /// What the core is actually given for `AETHER_PERF_PROFILE`, or null when
@@ -1178,20 +1218,92 @@ class VpnSettings {
       xrayChainProxies: xrayChainProxies,
       xrayChainExitId: xrayChainExitIdJson?.toString() ?? '',
     );
-    // MIGRATION (finding 8): when the loaded blob held chain proxies —
-    // raw links from an older build, or descriptors whose links live in
-    // secure storage — move the secrets and re-save the stripped blob in
-    // the background. The in-memory links are already usable, so the
-    // connection keeps working while the migration runs.
-    if (xrayChainProxies.isNotEmpty) {
-      unawaited(_migrateChainProxiesOnLoad(settings));
-    }
+    // No migration side effect here (Phase 5.4): parsing must be pure and
+    // cheap — the ladder parses/copies settings on every attempt. Boot
+    // runs [migrateChainProxiesOnLoad] exactly once after loading.
     return settings;
   }
 
+  /// A real field copy with [p] as the protocol (Phase 5.4). The old
+  /// JSON round-trip re-triggered the secrets migration on every ladder
+  /// attempt, raced `persist()`, and dropped hydrated chain-proxy links
+  /// (the blob only carries descriptors). Lists are copied so mutating
+  /// the variant never mutates the user's settings; chain proxies
+  /// themselves are immutable and shared, links included.
   VpnSettings copyWithProtocol(Protocol p) {
-    final copy = VpnSettings.fromJson(toJson());
-    copy.protocol = p;
-    return copy;
+    return VpnSettings(
+      mode: mode,
+      protocol: p,
+      scan: scan,
+      ipVersion: ipVersion,
+      transport: transport,
+      obfuscation: obfuscation,
+      endpoint: endpoint,
+      quickReconnect: quickReconnect,
+      fragment: fragment,
+      autoConnect: autoConnect,
+      killSwitch: killSwitch,
+      privateDns: privateDns,
+      lanShare: lanShare,
+      bypassLan: bypassLan,
+      ipv6Tunnel: ipv6Tunnel,
+      splitMode: splitMode,
+      splitApps: List.of(splitApps),
+      routeDirect: List.of(routeDirect),
+      routeBlock: List.of(routeBlock),
+      theme: theme,
+      language: language,
+      autoUpdate: autoUpdate,
+      autoDownload: autoDownload,
+      notifications: notifications,
+      watchdog: watchdog,
+      orbStyle: orbStyle,
+      exitFilter: exitFilter,
+      exitRulePaused: exitRulePaused,
+      exitPreferred: List.of(exitPreferred),
+      exitBlocked: List.of(exitBlocked),
+      exitAskAfter: exitAskAfter,
+      exitMaxTries: exitMaxTries,
+      coreExitLoc: coreExitLoc,
+      perf: perf,
+      perfRxKb: perfRxKb,
+      perfTxKb: perfTxKb,
+      quicV2: quicV2,
+      ech: ech,
+      secondHop: secondHop,
+      standaloneMode: standaloneMode,
+      psiphonRegion: psiphonRegion,
+      psiphonCdn: psiphonCdn,
+      hopHttp: hopHttp,
+      torCountry: torCountry,
+      torExitCountry: torExitCountry,
+      torExitStrict: torExitStrict,
+      torFastExit: torFastExit,
+      httpProxy: httpProxy,
+      socksPort: socksPort,
+      keepalive: keepalive,
+      tunMtu: tunMtu,
+      tunMtuMigrated: tunMtuMigrated,
+      coreMtu: coreMtu,
+      stallTimeout: stallTimeout,
+      tcpConnectSecs: tcpConnectSecs,
+      tcpKeepaliveSecs: tcpKeepaliveSecs,
+      halfCloseSecs: halfCloseSecs,
+      logLevel: logLevel,
+      xrayMode: xrayMode,
+      xrayVariant: xrayVariant,
+      workerDomain: workerDomain,
+      workerScriptName: workerScriptName,
+      workerAccountId: workerAccountId,
+      workerDeployed: workerDeployed,
+      workerFallback: workerFallback,
+      workerProxyIps: List.of(workerProxyIps),
+      warpRegistered: warpRegistered,
+      warpEndpoints: List.of(warpEndpoints),
+      serverlessFragment: serverlessFragment,
+      serverlessNoise: serverlessNoise,
+      xrayChainProxies: List.of(xrayChainProxies),
+      xrayChainExitId: xrayChainExitId,
+    );
   }
 }
