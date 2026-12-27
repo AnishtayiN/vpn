@@ -122,8 +122,10 @@ class CloudflareApi {
       if (quote > 0) text = text.substring(0, quote);
     }
     final token = text.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '');
-    if (token.isEmpty) throw const CloudflareException('Enter your API token',
+    if (token.isEmpty) {
+      throw const CloudflareException('Enter your API token',
           code: CloudflareErrorCode.tokenRequired);
+    }
     if (RegExp(r'^[0-9a-f]{37}$').hasMatch(token)) {
       throw const CloudflareException(
         'This looks like the Global API Key. Create an API token instead '
