@@ -548,87 +548,168 @@ class SocksProbe {
     throw SocketException('raw address lookup failed: $lastError');
   }
 
+  /// HTTPS exit-lookup endpoints, raced in parallel by [exitInfo].
+  ///
+  /// Field case 2026-12-27 (v1.10.2): connected and stable through a
+  /// Psiphon chain hop, stats live, but the exit IP/country card stayed
+  /// skeleton for minutes. The lookup had exactly two chances —
+  /// `www.cloudflare.com/cdn-cgi/trace`, then `ipapi.co/json/` — tried
+  /// one after the other inside one budget. Both are exactly the kind
+  /// of endpoint a shared Psiphon egress gets refused by (Cloudflare
+  /// bot/403 answers and ipapi.co's per-IP free quota, exhausted by
+  /// every other user of the same exit address, are the usual shapes;
+  /// a hung TLS handshake eats the budget the same way). One refused
+  /// or hung endpoint must not decide the card, so several independent
+  /// operators are raced and the first complete answer wins.
+  /// All HTTPS: the exit country decides the exit filter, so a
+  /// forgeable plain-HTTP answer must never supply it (Phase 2.2).
+  static const exitEndpoints =
+      <({String name, String path, bool trace})>[
+    (name: 'www.cloudflare.com', path: '/cdn-cgi/trace', trace: true),
+    // IP literal: no DNS inside the hop, and Cloudflare's edge cert
+    // carries the 1.1.1.1 IP SAN, so TLS validation still passes.
+    (name: '1.1.1.1', path: '/cdn-cgi/trace', trace: true),
+    (name: 'ipapi.co', path: '/json/', trace: false),
+    (name: 'ipwho.is', path: '/', trace: false),
+    (name: 'api.country.is', path: '/', trace: false),
+    (name: 'ipinfo.io', path: '/json', trace: false),
+    (name: 'freeipapi.com', path: '/api/json', trace: false),
+  ];
+
+  /// `ip`/`country` out of a geo API's JSON body, or null when the body
+  /// carries neither. The providers disagree on key names
+  /// (`country_code`, `countryCode`, `country`, `ipAddress`, …), so all
+  /// known spellings are read; the country still has to survive
+  /// [countryCode], so a full country *name* never leaks through as a
+  /// code. Pure, so the parsing is unit-testable without a network.
+  static ({String ip, String country})? geoExit(String body) {
+    Object? decoded;
+    try {
+      decoded = jsonDecode(body);
+    } catch (_) {
+      return null;
+    }
+    if (decoded is! Map) return null;
+    final map = decoded;
+    String pick(List<String> keys) {
+      for (final k in keys) {
+        final v = map[k];
+        if (v is String && v.trim().isNotEmpty) return v.trim();
+      }
+      return '';
+    }
+
+    final ip = pick(const ['ip', 'ipAddress', 'query']);
+    final cc = countryCode(
+        pick(const ['country_code', 'countryCode', 'country_code2', 'country']));
+    if (ip.isEmpty && cc.isEmpty) return null;
+    return (ip: ip, country: cc);
+  }
+
   /// Exit facts for the dashboard: the public IP the tunnel presents and the
   /// country that IP is registered in — this is the "VPN's own IP" the user
   /// sees after connecting.
   ///
-  /// Cloudflare's trace answers both in one request; when it is unreachable or
-  /// anonymised (Tor's `T1`, Cloudflare's `XX`), an HTTPS geo lookup goes
-  /// through the same SOCKS listener so the card still has something to show.
+  /// Every endpoint in [exitEndpoints] is asked at once through the same
+  /// SOCKS listener, each capped by the total [timeout]; the first answer
+  /// carrying both an IP and a country wins, a partial answer (IP only, or
+  /// an anonymised `loc=XX`/`T1`) is kept as a fallback while the rest
+  /// finish, and when nothing answers the thrown error names every
+  /// endpoint's failure so Diagnostics shows *why* the card is empty
+  /// instead of one opaque last error. Each failure is also reported to
+  /// [AppLog] (throttled per endpoint) for the same reason.
+  ///
+  /// [fetch] is a test seam: production passes null and the real
+  /// [httpsGet] runs; tests inject answers/failures per endpoint.
   static Future<({String ip, String country, String colo, int pingMs})> exitInfo({
     String host = '127.0.0.1',
     int port = 1819,
     Duration timeout = const Duration(seconds: 12),
+    Future<({String body, int pingMs})> Function(
+            ({String name, String path, bool trace}) endpoint,
+            Duration timeout)?
+        fetch,
   }) async {
-    Object? lastError;
+    final doFetch = fetch ??
+        (endpoint, budget) => httpsGet(endpoint.name, endpoint.path,
+            host: host, port: port, timeout: budget);
+    final completer =
+        Completer<({String ip, String country, String colo, int pingMs})>();
     ({String ip, String country, String colo, int pingMs})? partial;
-    final sw = Stopwatch()..start();
-    try {
-      // TLS only (Phase 2.2): the exit country decides the exit filter,
-      // so a forgeable plain-HTTP answer must never supply it. The trace
-      // gets most of the total budget; the geo fallback keeps the rest
-      // (Phase 5.7 — the two used to stack to 22 s).
-      final traceBudget =
-          Duration(milliseconds: timeout.inMilliseconds * 2 ~/ 3);
-      final r = await httpsGet(
-        'www.cloudflare.com',
-        '/cdn-cgi/trace',
-        host: host,
-        port: port,
-        timeout: traceBudget,
-      );
-      final map = parseTrace(r.body);
-      final ip = (map['ip'] ?? '').trim();
-      final cc = countryCode(map['loc'] ?? '');
-      if (ip.isNotEmpty && cc.isNotEmpty) {
-        return (
-          ip: ip,
-          country: cc,
-          colo: (map['colo'] ?? '').trim(),
-          pingMs: r.pingMs,
-        );
-      }
-      if (ip.isNotEmpty || cc.isNotEmpty) {
-        // Partial answer (Phase 5.6): keep it as a fallback, but let the
-        // geo lookup try to complete it instead of returning half an
-        // exit the filter then has to guess about.
-        partial = (
-          ip: ip,
-          country: cc,
-          colo: (map['colo'] ?? '').trim(),
-          pingMs: r.pingMs,
-        );
+    final failures = <String>[];
+    var pending = exitEndpoints.length;
+
+    void settle() {
+      if (completer.isCompleted) return;
+      if (partial != null) {
+        completer.complete(partial);
       } else {
-        lastError = const SocketException('empty trace');
+        completer.completeError(SocketException(
+            'exit lookup failed: ${failures.join('; ')}'));
       }
-    } catch (e) {
-      lastError = e;
+    }
+
+    // The total budget bounds the race even if an endpoint ignores its
+    // own cap; whatever partial answer arrived by then still counts.
+    final budgetTimer = Timer(timeout, settle);
+    for (final endpoint in exitEndpoints) {
+      unawaited(() async {
+        try {
+          final r = await doFetch(endpoint, timeout);
+          final ({String ip, String country, String colo, int pingMs}) exit;
+          if (endpoint.trace) {
+            final map = parseTrace(r.body);
+            exit = (
+              ip: (map['ip'] ?? '').trim(),
+              country: countryCode(map['loc'] ?? ''),
+              colo: (map['colo'] ?? '').trim(),
+              pingMs: r.pingMs,
+            );
+          } else {
+            final geo = geoExit(r.body);
+            exit = (
+              ip: geo?.ip ?? '',
+              country: geo?.country ?? '',
+              colo: '',
+              pingMs: r.pingMs,
+            );
+          }
+          if (exit.ip.isNotEmpty && exit.country.isNotEmpty) {
+            if (!completer.isCompleted) completer.complete(exit);
+          } else if (exit.ip.isNotEmpty || exit.country.isNotEmpty) {
+            // Partial: keep the most complete one seen (an IP beats a
+            // bare country for the card) and let the race continue.
+            final cur = partial;
+            if (cur == null ||
+                (cur.ip.isEmpty && exit.ip.isNotEmpty) ||
+                (cur.country.isEmpty && exit.country.isNotEmpty)) {
+              partial = (
+                ip: exit.ip.isNotEmpty ? exit.ip : (cur?.ip ?? ''),
+                country:
+                    exit.country.isNotEmpty ? exit.country : (cur?.country ?? ''),
+                colo: exit.colo.isNotEmpty ? exit.colo : (cur?.colo ?? ''),
+                pingMs: exit.pingMs,
+              );
+            }
+          } else {
+            failures.add('${endpoint.name}: empty answer');
+            AppLog.report('socks_probe.exitInfo.${endpoint.name}',
+                'empty answer');
+          }
+        } catch (e) {
+          failures.add('${endpoint.name}: $e');
+          AppLog.report('socks_probe.exitInfo.${endpoint.name}', e);
+        } finally {
+          pending--;
+          if (pending == 0) settle();
+        }
+      }());
     }
     try {
-      final r = await httpsGet(
-        'ipapi.co',
-        '/json/',
-        host: host,
-        port: port,
-        timeout: _remaining(sw, timeout),
-      );
-      final json = jsonDecode(r.body) as Map<String, dynamic>;
-      final ip = '${json['ip'] ?? ''}'.trim();
-      final cc = countryCode('${json['country_code'] ?? ''}');
-      if (ip.isNotEmpty || cc.isNotEmpty) {
-        return (
-          ip: ip.isNotEmpty ? ip : (partial?.ip ?? ''),
-          country: cc.isNotEmpty ? cc : (partial?.country ?? ''),
-          colo: partial?.colo ?? '',
-          pingMs: r.pingMs,
-        );
-      }
-      lastError = const SocketException('empty geo answer');
-    } catch (e) {
-      lastError = e;
+      return await completer.future;
+    } finally {
+      budgetTimer.cancel();
     }
-    if (partial != null) return partial;
-    throw SocketException('exit lookup failed: $lastError');
   }
 
   /// Normalises a country code coming from a trace/geo API. Empty string means
@@ -786,11 +867,23 @@ class SocksProbe {
       if (greet[0] != 0x05 || greet[1] != 0x00) {
         throw const SocketException('SOCKS5 handshake failed');
       }
-      final target = utf8.encode(name);
-      final req = BytesBuilder()
-        ..add([0x05, 0x01, 0x00, 0x03, target.length])
-        ..add(target)
-        ..add([0x01, 0xbb]); // port 443
+      // CONNECT target: an IP literal goes as ATYP 1/4 (no DNS inside
+      // the hop — the 1.1.1.1 trace endpoint exists for exactly the
+      // case where name resolution through the hop is what is broken);
+      // a hostname stays ATYP 3 so resolution happens in the tunnel.
+      final literal = InternetAddress.tryParse(name);
+      final req = BytesBuilder()..add([0x05, 0x01, 0x00]);
+      if (literal != null) {
+        req
+          ..add([literal.type == InternetAddressType.IPv6 ? 0x04 : 0x01])
+          ..add(literal.rawAddress);
+      } else {
+        final target = utf8.encode(name);
+        req
+          ..add([0x03, target.length])
+          ..add(target);
+      }
+      req.add([0x01, 0xbb]); // port 443
       socket.add(req.toBytes());
       await socket.flush().timeout(_remaining(sw, timeout));
       final reply = await readN(4);
@@ -811,8 +904,17 @@ class SocksProbe {
       await iter.cancel();
       secure = await SecureSocket.secure(socket, host: name)
           .timeout(_remaining(sw, timeout));
-      secure.write('GET $path HTTP/1.0\r\n'
-          'Host: $name\r\nUser-Agent: voidrau-probe\r\n\r\n');
+      // A browser-shaped request: several geo/trace operators answer
+      // bot-shaped user agents (the old `voidrau-probe`) with 403/429,
+      // which through a shared Psiphon egress reads as "no exit".
+      secure.write('GET $path HTTP/1.1\r\n'
+          'Host: $name\r\n'
+          'User-Agent: Mozilla/5.0 (Linux; Android 14) '
+          'AppleWebKit/537.36 (KHTML, like Gecko) '
+          'Chrome/131.0.0.0 Mobile Safari/537.36\r\n'
+          'Accept: */*\r\n'
+          'Accept-Encoding: identity\r\n'
+          'Connection: close\r\n\r\n');
       await secure.flush().timeout(_remaining(sw, timeout));
       final chunks = BytesBuilder();
       await for (final data in secure.timeout(_remaining(sw, timeout))) {
@@ -820,30 +922,137 @@ class SocksProbe {
         // on every chunk so a slow drip cannot stretch the probe.
         _remaining(sw, timeout);
         chunks.add(data);
-        if (chunks.length > 16384) break;
-        final text = utf8.decode(chunks.toBytes(), allowMalformed: true);
-        final headEnd = text.indexOf('\r\n\r\n');
-        if (headEnd != -1 &&
-            text.length > headEnd + 4 &&
-            traceBodyComplete(text.substring(headEnd + 4))) {
-          break;
-        }
+        if (chunks.length > 65536) break;
+        // Stop only when the HTTP framing says the body is whole
+        // (Content-Length reached, or the terminal chunk arrived).
+        // The old early break — "a body with no ip=/loc= lines is
+        // complete" — fired on the first chunk of every JSON geo
+        // answer, so a multi-chunk reply was decoded truncated and
+        // the fallback endpoint could never succeed through a hop
+        // that splits its writes.
+        if (httpsResponseComplete(chunks.toBytes())) break;
       }
       sw.stop();
-      final text = utf8.decode(chunks.takeBytes(), allowMalformed: true);
-      final headEnd = text.indexOf('\r\n\r\n');
-      final statusLine = text.split('\r\n').first;
-      if (!isSuccessStatusLine(statusLine)) {
-        throw SocketException('HTTPS probe status: $statusLine');
+      final parsed = parseHttpsResponse(chunks.takeBytes());
+      if (!isSuccessStatusLine(parsed.statusLine)) {
+        throw SocketException(
+            'HTTPS probe status: ${parsed.statusLine} from $name');
       }
-      return (
-        body: headEnd == -1 ? text : text.substring(headEnd + 4),
-        pingMs: sw.elapsedMilliseconds,
-      );
+      return (body: parsed.body, pingMs: sw.elapsedMilliseconds);
     } finally {
       secure?.destroy();
       socket.destroy();
     }
+  }
+
+  /// True when [raw] holds a whole HTTP response: headers plus a body
+  /// that satisfies its framing (Content-Length bytes, or the terminal
+  /// 0-chunk of a chunked body). A response with neither header is only
+  /// complete at stream close, so this stays false and the caller reads
+  /// to EOF. Pure, for unit tests.
+  static bool httpsResponseComplete(List<int> raw) {
+    final headEnd = _headerEnd(raw);
+    if (headEnd == -1) return false;
+    final headers = _parseHeaders(raw, headEnd);
+    final bodyLength = raw.length - (headEnd + 4);
+    if (headers['transfer-encoding']?.contains('chunked') ?? false) {
+      return _decodeChunked(raw.sublist(headEnd + 4)) != null;
+    }
+    final length = int.tryParse(headers['content-length'] ?? '');
+    if (length != null) return bodyLength >= length;
+    return false;
+  }
+
+  /// Splits a raw HTTPS response into its status line and decoded body:
+  /// chunked transfer encoding is de-framed and a gzip body (sent
+  /// despite `Accept-Encoding: identity`) is inflated, so callers parse
+  /// the payload the operator actually sent. Pure, for unit tests.
+  static ({String statusLine, String body}) parseHttpsResponse(
+      List<int> raw) {
+    final headEnd = _headerEnd(raw);
+    if (headEnd == -1) {
+      final text = utf8.decode(raw, allowMalformed: true);
+      return (statusLine: text.split('\r\n').first, body: '');
+    }
+    final head = utf8.decode(raw.sublist(0, headEnd), allowMalformed: true);
+    final statusLine = head.split('\r\n').first;
+    final headers = _parseHeaders(raw, headEnd);
+    var bodyBytes = raw.sublist(headEnd + 4);
+    if (headers['transfer-encoding']?.contains('chunked') ?? false) {
+      bodyBytes = _decodeChunked(bodyBytes) ?? bodyBytes;
+    } else {
+      final length = int.tryParse(headers['content-length'] ?? '');
+      if (length != null && bodyBytes.length > length) {
+        bodyBytes = bodyBytes.sublist(0, length);
+      }
+    }
+    if (headers['content-encoding']?.contains('gzip') ?? false) {
+      try {
+        bodyBytes = GZipCodec().decode(bodyBytes);
+      } catch (_) {
+        // Not actually gzip: fall through with the raw bytes; the
+        // caller's parser rejects them and the endpoint counts failed.
+      }
+    }
+    return (
+      statusLine: statusLine,
+      body: utf8.decode(bodyBytes, allowMalformed: true),
+    );
+  }
+
+  /// Index of the `\r\n\r\n` header terminator in [raw], or -1.
+  static int _headerEnd(List<int> raw) {
+    for (var i = 0; i + 3 < raw.length; i++) {
+      if (raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /// Lower-cased response headers (first value wins) from the header
+  /// block ending at [headEnd].
+  static Map<String, String> _parseHeaders(List<int> raw, int headEnd) {
+    final head = utf8.decode(raw.sublist(0, headEnd), allowMalformed: true);
+    final headers = <String, String>{};
+    for (final line in head.split('\r\n').skip(1)) {
+      final i = line.indexOf(':');
+      if (i <= 0) continue;
+      headers.putIfAbsent(line.substring(0, i).trim().toLowerCase(),
+          () => line.substring(i + 1).trim().toLowerCase());
+    }
+    return headers;
+  }
+
+  /// De-frames a chunked body, or null when the terminal chunk has not
+  /// arrived yet (the caller keeps reading). Chunk extensions and
+  /// trailers are tolerated.
+  static List<int>? _decodeChunked(List<int> raw) {
+    final out = BytesBuilder();
+    var at = 0;
+    while (true) {
+      final lineEnd = _crlfAt(raw, at);
+      if (lineEnd == -1) return null;
+      final sizeText = utf8
+          .decode(raw.sublist(at, lineEnd), allowMalformed: true)
+          .split(';')
+          .first
+          .trim();
+      final size = int.tryParse(sizeText, radix: 16);
+      if (size == null) return null;
+      final start = lineEnd + 2;
+      if (size == 0) return out.takeBytes();
+      if (raw.length < start + size + 2) return null;
+      out.add(raw.sublist(start, start + size));
+      at = start + size + 2; // chunk + trailing CRLF
+    }
+  }
+
+  static int _crlfAt(List<int> raw, int from) {
+    for (var i = from; i + 1 < raw.length; i++) {
+      if (raw[i] == 13 && raw[i + 1] == 10) return i;
+    }
+    return -1;
   }
 
   /// Fast SOCKS5 greeting check: true when the listener completes a

@@ -2170,11 +2170,19 @@ class VpnController extends ChangeNotifier {
           attempts: 1,
           timeout: const Duration(seconds: 8),
         );
-        final refreshExit = tick % exitRefreshTicks == 1;
+        // While the exit is still unknown the card is skeleton, so
+        // retry far more often than the steady-state cadence: a hop
+        // that refused the first lookup (shared-egress 403/429) often
+        // answers seconds later, and the user should not stare at a
+        // blank card for a whole 20 s refresh period (v1.10.2 field
+        // case: skeleton past 62 s).
+        final refreshExit = tick % exitRefreshTicks == 1 ||
+            (snapshot.ip.isEmpty && tick % 3 == 1);
         if (!refreshExit) {
           _set(snapshot.copyWith(pingMs: ping));
         } else {
-          final exit = await SocksProbe.exitInfo(port: devicePort);
+          final exit = await SocksProbe.exitInfo(
+              port: devicePort, timeout: const Duration(seconds: 8));
           if (exit.ip.isEmpty && exit.country.isEmpty) {
             // Transient lookup failure: keep the last exit. Three empty
             // refreshes in a row clear it (see _emptyExitProbes).
