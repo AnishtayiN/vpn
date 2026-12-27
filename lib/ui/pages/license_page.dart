@@ -29,7 +29,7 @@ class _LicensePageState extends State<VoidrauLicensePage> {
     super.dispose();
   }
 
-  S get s => S(Localizations.localeOf(context).languageCode);
+  S get s => S.of(context);
 
   Future<void> _activate({String? explicitKey}) async {
     final rawKey = explicitKey ?? _keyController.text.trim();
@@ -73,11 +73,8 @@ class _LicensePageState extends State<VoidrauLicensePage> {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text(
-                s.isFa
-                    ? 'کد لایسنس جای‌گذاری شد: ${LicenseService.maskKey(extracted)}'
-                    : 'License key pasted: ${LicenseService.maskKey(extracted)}',
-              ),
+              content:
+                  Text(s.licenseKeyPasted(LicenseService.maskKey(extracted))),
               duration: const Duration(seconds: 2),
             ),
           );
@@ -87,11 +84,7 @@ class _LicensePageState extends State<VoidrauLicensePage> {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text(
-                s.isFa
-                    ? 'کد معتبری در کلیپ‌بورد پیدا نشد'
-                    : 'No valid license key found in clipboard',
-              ),
+              content: Text(s.licenseKeyNotInClipboard),
             ),
           );
         }
@@ -123,9 +116,9 @@ class _LicensePageState extends State<VoidrauLicensePage> {
     switch (p) {
       case 'paid':
       case 'admin':
-        return s.isFa ? 'خریداری‌شده ویژه ⭐️' : 'Paid Premium';
+        return s.licensePlanPaid;
       case 'trial':
-        return s.isFa ? 'تست رایگان موقت 🎁' : 'Free Trial';
+        return s.licensePlanTrial;
       default:
         return p;
     }
@@ -139,11 +132,7 @@ class _LicensePageState extends State<VoidrauLicensePage> {
       widget.onChanged();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            s.isFa
-                ? 'وضعیت لایسنس با موفقیت بررسی شد'
-                : 'License status updated',
-          ),
+          content: Text(s.licenseStatusUpdated),
         ),
       );
     }
@@ -153,9 +142,7 @@ class _LicensePageState extends State<VoidrauLicensePage> {
     Clipboard.setData(ClipboardData(text: key));
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(
-          s.isFa ? 'کد لایسنس کپی شد' : 'License key copied',
-        ),
+        content: Text(s.licenseKeyCopied),
       ),
     );
   }
@@ -232,15 +219,18 @@ class _LicensePageState extends State<VoidrauLicensePage> {
                                   Text(
                                     lic.formatRemaining(fa: s.isFa),
                                     textAlign: TextAlign.center,
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontSize: 20,
                                       fontWeight: FontWeight.w900,
-                                      color: VoidrauColors.cyan,
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .primary,
                                     ),
                                   ),
                                   const SizedBox(height: 4),
                                   Text(
-                                    '${s.isFa ? 'تاریخ انقضا:' : 'Expiry:'} ${lic.formatExpiry(fa: s.isFa)}',
+                                    s.licenseExpiryLine(
+                                        lic.formatExpiry(fa: s.isFa)),
                                     textAlign: TextAlign.center,
                                     style: TextStyle(
                                       color: VoidrauTheme.mutedOf(context),
@@ -271,10 +261,10 @@ class _LicensePageState extends State<VoidrauLicensePage> {
                         ),
                         child: Text(
                           _planLabel(lic.plan!),
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w600,
-                            color: VoidrauColors.cyan,
+                            color: Theme.of(context).colorScheme.primary,
                           ),
                         ),
                       ),
@@ -460,9 +450,11 @@ class _LicensePageState extends State<VoidrauLicensePage> {
                               LicenseService.maskKey(lic.key),
                               style: const TextStyle(
                                 fontFamily: 'Consolas',
+                                fontFamilyFallback: ['monospace'],
                                 fontWeight: FontWeight.w700,
                                 letterSpacing: 0.5,
                               ),
+                              textDirection: TextDirection.ltr,
                             ),
                             const SizedBox(width: 8),
                             Icon(Icons.copy_rounded,
@@ -542,9 +534,11 @@ class _LicensePageState extends State<VoidrauLicensePage> {
           textAlign: TextAlign.center,
           style: const TextStyle(
             fontFamily: 'Consolas',
+            fontFamilyFallback: ['monospace'],
             letterSpacing: 1.1,
             fontWeight: FontWeight.w600,
           ),
+          textDirection: TextDirection.ltr,
           decoration: InputDecoration(
             hintText: 'VDRV-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX',
             border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
@@ -560,7 +554,7 @@ class _LicensePageState extends State<VoidrauLicensePage> {
               child: OutlinedButton.icon(
                 onPressed: _busy ? null : _pasteFromClipboard,
                 icon: const Icon(Icons.content_paste_rounded, size: 16),
-                label: Text(s.isFa ? 'چسباندن' : 'Paste'),
+                label: Text(s.paste),
               ),
             ),
             const SizedBox(width: 8),
@@ -592,7 +586,7 @@ class _LicensePageState extends State<VoidrauLicensePage> {
             textAlign: TextAlign.center,
             style: TextStyle(
               color: _message == s.licenseOk
-                  ? VoidrauColors.cyan
+                  ? Theme.of(context).colorScheme.primary
                   : VoidrauColors.coral,
               fontWeight: FontWeight.w600,
             ),

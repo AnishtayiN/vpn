@@ -67,6 +67,18 @@ class _CountryPickerScreenState extends State<CountryPickerScreen> {
   ];
 
   String _query = '';
+  List<String>? _orderedCache;
+  String? _orderedKey;
+
+  /// Owns the search text so the clear button can actually empty the
+  /// field, not just the query behind it.
+  final _search = TextEditingController();
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
 
   bool get _isPsiphon => widget.engine == CountryPickerEngine.psiphon;
 
@@ -103,17 +115,23 @@ class _CountryPickerScreenState extends State<CountryPickerScreen> {
     final allCodes = kCountries.keys.toList();
     // Psiphon: nearby countries first (in NEARBY order), then the rest
     // sorted by localized name. Tor: everything sorted by localized name.
-    final List<String> allOrdered;
-    if (_isPsiphon) {
-      final rest = allCodes.where((c) => !_psiphonNearby.contains(c)).toList()
-        ..sort((a, b) => countryLabel(a, fa: s.isFa)
-            .compareTo(countryLabel(b, fa: s.isFa)));
-      allOrdered = [..._psiphonNearby, ...rest];
-    } else {
-      allOrdered = allCodes
-        ..sort((a, b) => countryLabel(a, fa: s.isFa)
-            .compareTo(countryLabel(b, fa: s.isFa)));
+    // Sorting ~200 localized labels per tick is wasteful; memoize per
+    // locale + mode (the country set itself is static).
+    final cacheKey = '${s.languageCode}|$_isPsiphon';
+    if (_orderedCache == null || _orderedKey != cacheKey) {
+      if (_isPsiphon) {
+        final rest = allCodes.where((c) => !_psiphonNearby.contains(c)).toList()
+          ..sort((a, b) => countryLabel(a, fa: s.isFa)
+              .compareTo(countryLabel(b, fa: s.isFa)));
+        _orderedCache = [..._psiphonNearby, ...rest];
+      } else {
+        _orderedCache = allCodes
+          ..sort((a, b) => countryLabel(a, fa: s.isFa)
+              .compareTo(countryLabel(b, fa: s.isFa)));
+      }
+      _orderedKey = cacheKey;
     }
+    final allOrdered = _orderedCache!;
     final rows = <_Row>[];
     if (_matchesWord(_query, const [
       'auto',
@@ -196,6 +214,7 @@ class _CountryPickerScreenState extends State<CountryPickerScreen> {
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
             child: TextField(
+              controller: _search,
               onChanged: (v) => setState(() => _query = v),
               decoration: InputDecoration(
                 hintText: s.countrySearch,
@@ -204,7 +223,11 @@ class _CountryPickerScreenState extends State<CountryPickerScreen> {
                     ? null
                     : IconButton(
                         icon: const Icon(Icons.clear, size: 20),
-                        onPressed: () => setState(() => _query = ''),
+                        tooltip: s.clearAll,
+                        onPressed: () => setState(() {
+                          _search.clear();
+                          _query = '';
+                        }),
                       ),
                 filled: true,
                 fillColor: VoidrauTheme.surfaceOf(context),

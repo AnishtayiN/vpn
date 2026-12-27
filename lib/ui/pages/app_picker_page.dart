@@ -49,7 +49,7 @@ class _AppPickerPageState extends State<AppPickerPage> {
   void _onControllerChanged() {
     final fresh = SplitRules.parseApps(widget.controller.apps);
     final changed = fresh.length != apps.length ||
-        !fresh.every((a) => apps.any((b) => b.id == a.id));
+        !fresh.map((a) => a.id).toSet().containsAll(apps.map((b) => b.id));
     if (changed && mounted) setState(() => apps = fresh);
   }
 
@@ -119,13 +119,16 @@ class _AppPickerPageState extends State<AppPickerPage> {
               ),
             ),
           ),
-          if (apps.isEmpty)
+          if (apps.isEmpty) ...[
             Padding(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
               child: Text(s.splitPerAppUnsupported,
                   style: TextStyle(color: VoidrauTheme.mutedOf(context))),
-            )
-          else ...[
+            ),
+            // No platform app list (Windows/desktop): hand-typed
+            // executable paths are the list, and they must be reachable.
+            Expanded(child: _manualList(s)),
+          ] else ...[
             Wrap(
               spacing: 4,
               children: [
@@ -179,9 +182,7 @@ class _AppPickerPageState extends State<AppPickerPage> {
               ),
             ),
             Expanded(
-              child: c.apps.isEmpty
-                  ? _manualList(s)
-                  : rows.isEmpty
+              child: rows.isEmpty
                       ? Center(
                           child: Text(s.appSearchEmpty,
                               style: TextStyle(
@@ -233,6 +234,7 @@ class _AppPickerPageState extends State<AppPickerPage> {
           child: OutlinedButton.icon(
             onPressed: () async {
               final path = await _askPath(context, s.addExe);
+              if (!mounted) return;
               if (path != null && path.trim().isNotEmpty) {
                 setState(() => selected.add(path.trim()));
                 _save();
@@ -263,24 +265,69 @@ class _AppPickerPageState extends State<AppPickerPage> {
     );
   }
 
-  Future<String?> _askPath(BuildContext context, String title) async {
-    final box = TextEditingController();
+  Future<String?> _askPath(BuildContext context, String title) {
     return showDialog<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(title),
-        content: TextField(
-          controller: box,
-          autofocus: true,
-          decoration: const InputDecoration(hintText: 'C:\\Program Files\\...'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, box.text),
-            child: Text(widget.controller.s.apply),
-          ),
-        ],
+      builder: (_) => _PathDialog(
+        title: title,
+        cancelLabel: widget.controller.s.cancel,
+        applyLabel: widget.controller.s.apply,
       ),
+    );
+  }
+}
+
+/// Add-executable-path dialog. Owns its [TextEditingController] and
+/// disposes it with the dialog's State — the old code created one per
+/// opening and never disposed it (and disposing right after the
+/// showDialog future completes would race the exit animation).
+class _PathDialog extends StatefulWidget {
+  const _PathDialog({
+    required this.title,
+    required this.cancelLabel,
+    required this.applyLabel,
+  });
+
+  final String title;
+  final String cancelLabel;
+  final String applyLabel;
+
+  @override
+  State<_PathDialog> createState() => _PathDialogState();
+}
+
+class _PathDialogState extends State<_PathDialog> {
+  final _box = TextEditingController();
+
+  @override
+  void dispose() {
+    _box.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: TextField(
+        controller: _box,
+        autofocus: true,
+        // Executable paths are LTR even in the Persian UI.
+        textDirection: TextDirection.ltr,
+        decoration:
+            const InputDecoration(hintText: 'C:\\Program Files\\...'),
+        onSubmitted: (v) => Navigator.pop(context, v),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(widget.cancelLabel),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(context, _box.text),
+          child: Text(widget.applyLabel),
+        ),
+      ],
     );
   }
 }

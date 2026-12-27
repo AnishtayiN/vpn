@@ -43,7 +43,15 @@ class RateSparkline extends StatelessWidget {
 }
 
 class _SparkPainter extends CustomPainter {
-  _SparkPainter(this.down, this.up, {required this.gridColor});
+  // Snapshot copies: callers may pass a shared mutable history list that
+  // they keep appending to / trimming in place. Holding the caller's list
+  // would make old and new painters see the same (already-mutated) values,
+  // so shouldRepaint could never tell the graph had changed once the
+  // history reached its cap and the length stopped growing.
+  _SparkPainter(List<double> down, List<double> up,
+      {required this.gridColor})
+      : down = List.of(down),
+        up = List.of(up);
   final List<double> down;
   final List<double> up;
 
@@ -93,14 +101,18 @@ class _SparkPainter extends CustomPainter {
   @override
   bool shouldRepaint(_SparkPainter old) {
     if (old.gridColor != gridColor) return true;
-    if (old.down.length != down.length || old.up.length != up.length) {
-      return true;
+    // Full comparison, not just length + last value: at the history cap a
+    // new sample shifts every point left while length (and possibly the
+    // last value) stay the same, and the line must still move. Histories
+    // are capped at ~60 points, so this is cheap.
+    return !_sameValues(old.down, down) || !_sameValues(old.up, up);
+  }
+
+  static bool _sameValues(List<double> a, List<double> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
     }
-    if (down.isEmpty && up.isEmpty) return false;
-    final lastDownOld = old.down.isEmpty ? 0 : old.down.last;
-    final lastUpOld = old.up.isEmpty ? 0 : old.up.last;
-    final lastDown = down.isEmpty ? 0 : down.last;
-    final lastUp = up.isEmpty ? 0 : up.last;
-    return lastDownOld != lastDown || lastUpOld != lastUp;
+    return true;
   }
 }

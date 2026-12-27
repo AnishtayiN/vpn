@@ -44,6 +44,15 @@ class _VoidrauAppState extends State<VoidrauApp> with WidgetsBindingObserver {
   final _navigator = GlobalKey<NavigatorState>();
   bool _locked = false;
 
+  /// Phase 6: the controller notifies on every log line / stats tick, but
+  /// MaterialApp itself only depends on theme, locale/direction and which
+  /// gate screen is showing. Cache the built app under that signature and
+  /// hand back the identical widget for unrelated ticks, so Flutter skips
+  /// rebuilding the whole app subtree; HomeShell and the pages keep
+  /// listening to the controller themselves for live data.
+  (ThemeChoice, bool, bool, bool, bool)? _appSignature;
+  Widget? _cachedApp;
+
   @override
   void initState() {
     super.initState();
@@ -125,7 +134,17 @@ class _VoidrauAppState extends State<VoidrauApp> with WidgetsBindingObserver {
           ThemeChoice.system =>
             MediaQuery.platformBrightnessOf(context) == Brightness.dark,
         };
-        return MaterialApp(
+        final signature = (
+          theme,
+          dark,
+          controller.rtl,
+          controller.blocked,
+          LicenseService.instance.isActive,
+        );
+        final cached = _cachedApp;
+        if (cached != null && signature == _appSignature) return cached;
+        _appSignature = signature;
+        return _cachedApp = MaterialApp(
           title: 'VoidrauVPN',
           navigatorKey: _navigator,
           debugShowCheckedModeBanner: false,

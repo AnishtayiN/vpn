@@ -114,10 +114,17 @@ class _ChainProxiesPageState extends State<ChainProxiesPage> {
                   const SizedBox(width: 10),
                   OutlinedButton.icon(
                     onPressed: () async {
-                      final data = await Clipboard.getData('text/plain');
-                      final text = data?.text?.trim() ?? '';
-                      if (text.isNotEmpty) {
-                        setState(() => _input.text = text);
+                      try {
+                        final data =
+                            await Clipboard.getData('text/plain');
+                        if (!mounted) return;
+                        final text = data?.text?.trim() ?? '';
+                        if (text.isNotEmpty) {
+                          setState(() => _input.text = text);
+                        }
+                      } catch (_) {
+                        // Clipboard can be unavailable (permission/platform);
+                        // pasting by hand still works, so stay silent.
                       }
                     },
                     icon: const Icon(Icons.paste_rounded, size: 18),

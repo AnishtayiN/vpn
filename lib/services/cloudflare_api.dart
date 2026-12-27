@@ -20,9 +20,13 @@ import 'package:http_parser/http_parser.dart' show MediaType;
 ///   3. upload `worker/worker.js` with its one ENV binding (base64 JSON
 ///      `{v, id, pips, fb}` — the VLESS UUID, proxy IPs and fallback site),
 ///   4. enable the workers.dev subdomain for the script.
+enum CloudflareErrorCode { tokenRequired, globalKey, tokenInvalid, domainAttach, api }
+
 class CloudflareException implements Exception {
   final String message;
-  const CloudflareException(this.message);
+  final CloudflareErrorCode code;
+  const CloudflareException(this.message,
+      {this.code = CloudflareErrorCode.api});
 
   @override
   String toString() => message;
@@ -118,16 +122,19 @@ class CloudflareApi {
       if (quote > 0) text = text.substring(0, quote);
     }
     final token = text.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '');
-    if (token.isEmpty) throw const CloudflareException('Enter your API token');
+    if (token.isEmpty) throw const CloudflareException('Enter your API token',
+          code: CloudflareErrorCode.tokenRequired);
     if (RegExp(r'^[0-9a-f]{37}$').hasMatch(token)) {
       throw const CloudflareException(
         'This looks like the Global API Key. Create an API token instead '
         '(use the button above).',
+        code: CloudflareErrorCode.globalKey,
       );
     }
     if (token.length < 30) {
       throw const CloudflareException(
         "That doesn't look like a Cloudflare API token. Copy the token itself.",
+        code: CloudflareErrorCode.tokenInvalid,
       );
     }
     return token;
@@ -375,6 +382,7 @@ class CloudflareApi {
     throw CloudflareException(
       'Could not attach $hostname: ${lastError?.message ?? 'no matching zone'}. '
       'The domain must be a zone on this Cloudflare account.',
+      code: CloudflareErrorCode.domainAttach,
     );
   }
 

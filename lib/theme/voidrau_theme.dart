@@ -35,7 +35,19 @@ class VoidrauColors {
           ? muted
           : Theme.of(context).colorScheme.onSurfaceVariant;
 
-  static ThemeData dark() {
+  /// Phase 6: built once and reused. `dark()`/`light()` used to construct a
+  /// fresh [ThemeData] on every controller tick (log line, stats update),
+  /// which also made MaterialApp treat the theme as changed each time.
+  /// Returning the identical instance lets Flutter skip theme propagation
+  /// when nothing theme-related actually changed.
+  static final ThemeData darkTheme = _buildDark();
+  static final ThemeData lightTheme = _buildLight();
+
+  static ThemeData dark() => darkTheme;
+
+  static ThemeData light() => lightTheme;
+
+  static ThemeData _buildDark() {
     final base = ThemeData(
       useMaterial3: true,
       brightness: Brightness.dark,
@@ -74,7 +86,7 @@ class VoidrauColors {
     );
   }
 
-  static ThemeData light() {
+  static ThemeData _buildLight() {
     const primary = Color(0xFF0E6E8A);
     const scaffold = Color(0xFFEDF3F8);
     const cardSurface = Color(0xFFF8FBFD);
