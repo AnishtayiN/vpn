@@ -1,0 +1,14 @@
+Phase 8 test-count floor (not wired into CI yet — the workflow agent
+owns .github/workflows; wire a check there if a ratchet is wanted).
+
+Counted as test()/testWidgets() declarations across test/*.dart
+(grep -rhoE '^\s*(test|testWidgets)\(' test/*.dart | wc -l).
+Loop-generated cases (ConnectPage phases, fa text scales) make the
+runtime test count higher than the declaration count.
+
+Before Phase 8: 518 declarations in 41 files (3 testWidgets).
+After  Phase 8: 535 declarations in 44 files (12 testWidgets),
+                25 new runtime tests.
+
+Floor: declarations must not drop below 535 without an explicit
+decision recorded here.

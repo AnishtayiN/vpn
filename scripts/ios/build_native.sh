@@ -22,7 +22,13 @@ fetch third_party/aether https://github.com/CluvexStudio/Aether.git "$AETHER_REV
 fetch third_party/hev-ios https://github.com/heiher/hev-socks5-tunnel.git "$HEV_REV"
 # App extensions must never fork/exec (post-up scripts, daemon()). The patch
 # stubs those two call sites exactly as upstream already does for tvOS.
-patch -p1 -d third_party/hev-ios < scripts/ios/hev-ios.patch
+# Idempotent (Phase 8): fetch() force-checks-out a clean tree, but a re-run
+# after a partial failure must not die on "previously applied patch".
+if patch -p1 -R --dry-run -d third_party/hev-ios < scripts/ios/hev-ios.patch >/dev/null 2>&1; then
+  echo 'hev-ios.patch already applied; skipping'
+else
+  patch -p1 -d third_party/hev-ios < scripts/ios/hev-ios.patch
+fi
 rustup toolchain install "$RUST_VERSION" --profile minimal
 rustup target add --toolchain "$RUST_VERSION" aarch64-apple-ios
 export IPHONEOS_DEPLOYMENT_TARGET=16.0

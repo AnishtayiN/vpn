@@ -7,7 +7,6 @@ on:
         description: "App version to build and publish (example: 1.0.0). Required before the workflow starts."
         required: true
         type: string
-        default: "1.0.0"
       notes:
         description: "Release notes shown on GitHub Releases and in the in-app updater"
         required: false
@@ -27,8 +26,10 @@ on:
     tags:
       - "v*"
 
+# Least privilege (Phase 8): read everywhere; only the publish job below
+# escalates to contents: write.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -38,6 +39,8 @@ env:
   LICAPI: https://voidrau.massagetoanishtayin.workers.dev
   FLUTTER_VERSION: "3.35.7"
   JAVA_VERSION: "17"
+  # TODO(Phase 8): pin an exact Go patch (1.27.x) once the current patch is
+  # verified against xray/go.mod; setup-go resolves the newest 1.27 patch.
   GO_VERSION: "1.27"
   AETHER_TAG: "v2.4.0"
   AETHER_LEGACY_TAG: "v2.3.0"
@@ -47,6 +50,7 @@ env:
 jobs:
   version:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.v.outputs.version }}
       notes: ${{ steps.v.outputs.notes }}
@@ -77,19 +81,41 @@ jobs:
             echo "::error::Version must look like 1.0.0 (got '$VERSION')"
             exit 1
           fi
+          # Random delimiter: user notes containing a line "EOF" must not
+          # terminate the multiline output early / inject extra outputs.
+          DELIM="VOIDRAU_NOTES_$(openssl rand -hex 16)"
           {
             echo "version=${VERSION}"
             echo "prerelease=${PRE}"
             echo "core_only=${CORE_ONLY}"
-            echo "notes<<EOF"
+            echo "notes<<${DELIM}"
             echo "${NOTES}"
-            echo "EOF"
+            echo "${DELIM}"
           } >> "$GITHUB_OUTPUT"
           echo "Building VoidrauVPN v${VERSION}"
 
-  android:
+  # Gate (Phase 8): never build/publish a release whose analyze+test is red.
+  # Mirrors ci.yml's analyze job (same Flutter pin).
+  gate:
     needs: version
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - run: flutter pub get
+      - name: Analyze
+        run: flutter analyze
+      - name: Test
+        run: flutter test
+
+  android:
+    needs: [version, gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     # Dual-core Android build (VoidrauVPN v1.4.0+):
     #  - legacy: Aether 2.3.0, minSdk 24, for Android 7-9. Its files carry a
     #    -Legacy suffix so a user on an old phone never picks the modern
@@ -197,10 +223,11 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
             mkdir -p android/.android-signing
-            echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android/.android-signing/voidrauvpn.jks
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/.android-signing/voidrauvpn.jks
             export ANDROID_KEYSTORE_PATH="$GITHUB_WORKSPACE/android/.android-signing/voidrauvpn.jks"
           fi
           # Phase 2.3 fail-closed: a release without the keystore would be
@@ -264,7 +291,8 @@ jobs:
             release/*.aab
 
   windows:
-    needs: version
+    needs: [version, gate]
+    timeout-minutes: 90
     # Pin to windows-2022: the VS2026 "windows-latest" image isn't supported by
     # Flutter 3.27.4, whose tooling maps any non-17 VS major version to the
     # "Visual Studio 16 2019" CMake generator (flutter_tools visual_studio.dart).
@@ -283,7 +311,7 @@ jobs:
       - name: Setup CMake
         uses: jwlawson/actions-setup-cmake@0d6a7d60b009d01c9e7523be22153ff8f19460d3 # v2
         with:
-          cmake-version: '3.28'
+          cmake-version: '3.28.6'
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -354,6 +382,9 @@ jobs:
           # the script directory (scripts\), not the workspace root.
           echo "OUT=$((Resolve-Path $out).Path)" >> $env:GITHUB_ENV
       - name: Install Inno Setup
+        # TODO(Phase 8): pin --version=<exact> once the current Chocolatey
+        # innosetup version is verified; pinning a guessed version would
+        # break the Windows release outright.
         run: choco install innosetup -y
       - name: Build installer
         shell: pwsh
@@ -386,6 +417,9 @@ jobs:
   publish:
     needs: [version, android, windows]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -454,7 +488,7 @@ jobs:
           (cd release && sha256sum * > SHA256SUMS.txt)
           ls -la release
           USER_NOTES="${NOTES_BODY:-}"
-          NOTES=$(cat <<EOF
+          NOTES=$(cat <<VOIDRAU_RELEASE_NOTES_EOF
           ## VoidrauVPN v${VERSION}
 
           ${USER_NOTES}
@@ -485,7 +519,7 @@ jobs:
           Installing over an older version keeps your settings. The in-app updater
           reads this GitHub Release.
 
-          EOF
+          VOIDRAU_RELEASE_NOTES_EOF
           )
           # The heredoc body keeps the workflow's indentation; strip it so the
           # notes render as Markdown (and read cleanly inside the app).
@@ -493,8 +527,11 @@ jobs:
           PREFLAG=()
           if [[ "$PRE" == "true" ]]; then PREFLAG=(--prerelease); fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release/* --clobber
-            gh release edit "$TAG" --title "VoidrauVPN v${VERSION}" --notes "$NOTES" ${PREFLAG[@]+"${PREFLAG[@]}"}
+            # No --clobber (Phase 8): silently overwriting published assets
+            # breaks checksums/updater trust. If an asset already exists the
+            # upload fails; bump the version or delete the asset manually.
+            echo "::error::Release $TAG already exists; refusing to overwrite its assets. Bump the version or delete the release/assets manually, then re-run."
+            exit 1
           else
             gh release create "$TAG" release/* --title "VoidrauVPN v${VERSION}" --notes "$NOTES" ${PREFLAG[@]+"${PREFLAG[@]}"}
           fi

@@ -5,7 +5,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HEV_TAG="${HEV_TAG:-2.17.1}"
 NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 if [[ -z "$NDK" && -n "${ANDROID_HOME:-}" ]]; then
-  NDK="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | tail -n1 || true)"
+  # sort -V: lexicographic order picks e.g. 9.x over 27.x (Phase 8).
+  NDK="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n1 || true)"
 fi
 if [[ -z "$NDK" ]]; then
   echo "Android NDK not found" >&2

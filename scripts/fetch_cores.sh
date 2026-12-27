@@ -299,7 +299,7 @@ if runtime is not None:
     shutil.copy2(runtime, dest / "msys-2.0.dll")
     print("staged msys-2.0.dll")
 else:
-    print("Warning: msys-2.0.dll not in the zip; hev would die with 0xC0000135")
+    raise SystemExit("Error: msys-2.0.dll missing from the hev win64 zip; hev would die with 0xC0000135 (STATUS_DLL_NOT_FOUND)")
 
 # hev loads wintun.dll from its own directory. Keep the pinned WinTUN build when
 # it is already staged, otherwise take the copy that ships in this zip.

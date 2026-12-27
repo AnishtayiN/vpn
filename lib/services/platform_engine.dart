@@ -560,7 +560,7 @@ class WindowsEngine {
     core.stderr.transform(utf8.decoder).listen((chunk) {
       if (identical(_core, core)) _onLog(chunk);
     });
-    core.exitCode.then((code) {
+    unawaited(core.exitCode.then((code) {
       if (!identical(_core, core)) return; // stale session's core
       _coreExited = true;
       if (exitShouldFailSession(
@@ -575,7 +575,7 @@ class WindowsEngine {
         // reconnect proves capture again (or the user disconnects).
         unawaited(engageKillSwitch());
       }
-    });
+    }));
 
     // A standalone Psiphon/Tor mode or a reverse hop is a slow starter
     // (Psiphon gets up to 180 s, Tor's bootstrap plus bridges a minute or

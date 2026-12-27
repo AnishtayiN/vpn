@@ -6,6 +6,17 @@ linter:
     prefer_const_constructors: true
     prefer_const_literals_to_create_immutables: true
     use_build_context_synchronously: true
+    # Phase 8: the codebase already wraps fire-and-forget futures in
+    # unawaited() (35 sites); the one bare .then() in an async body
+    # (platform_engine core exit) was wrapped to enable this.
+    unawaited_futures: true
+    # Phase 8: every method/getter already declares its return type
+    # (record-typed ones included), so this is free to enforce.
+    always_declare_return_types: true
+    # discarded_futures is deliberately NOT enabled yet: ~65 bare
+    # future-returning calls in void callbacks (mostly c.persist() in
+    # onChanged handlers) plus ~10 arrow callbacks returning futures
+    # would fail analyze. Enable it only with that cleanup.
 
 analyzer:
   exclude:

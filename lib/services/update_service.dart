@@ -275,20 +275,25 @@ class UpdateService {
         throw const FileSystemException(
             'refusing to install update without a valid sha-256 digest');
       }
-      {
-        // Stream-hash: a large installer must not be read whole into RAM.
-        final hash =
-            (await sha256.bind(file.openRead()).first).toString();
-        if (hash.toLowerCase() != expectedSha256.toLowerCase()) {
-          await file.delete();
-          throw const FileSystemException('SHA-256 mismatch');
-        }
+      if (!await verifySha256(file, expectedSha256)) {
+        await file.delete();
+        throw const FileSystemException('SHA-256 mismatch');
       }
       onProgress(1);
       return file;
     } finally {
       client.close(force: true);
     }
+  }
+
+  /// True when [file]'s SHA-256 equals [expectedSha256] (case-insensitive).
+  /// A missing/short digest never verifies — fail closed. Stream-hashed:
+  /// a large installer must not be read whole into RAM. Pure file IO, for
+  /// unit tests (Phase 8); [download] is the only production caller.
+  static Future<bool> verifySha256(File file, String? expectedSha256) async {
+    if (expectedSha256 == null || expectedSha256.length != 64) return false;
+    final hash = (await sha256.bind(file.openRead()).first).toString();
+    return hash.toLowerCase() == expectedSha256.toLowerCase();
   }
 
   static bool isNewer(String latest, String current) => _isNewer(latest, current);

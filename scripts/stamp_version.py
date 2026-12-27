@@ -24,6 +24,8 @@ def parse(raw: str) -> tuple[str, int]:
                 "major version instead"
             )
     code = major * 10000 + minor * 100 + patch
+    # Google Play / Android versionCode ceiling (Phase 8).
+    assert code <= 2100000000, f"versionCode {code} exceeds 2100000000"
     if code < 1:
         code = 1
     return v, code
