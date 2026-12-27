@@ -14,14 +14,16 @@ import 'package:voidrauvpn/services/windows_proxy.dart';
 /// `stop()` is a no-op off Windows — the Windows engine is only reached
 /// through `Platform.isWindows`. So this file tests the chain from the
 /// Windows engine down, which is the part that actually touches the
-/// proxy: `WindowsEngine.stop()` must consume the on-disk proxy snapshot
-/// a hard-killed run left behind, and must *not* restore while
+/// proxy: `WindowsEngine.stop()` must restore from the on-disk proxy
+/// snapshot a hard-killed run left behind, and must *not* restore while
 /// `keepBlock` is set (recovery teardown keeps the dead-listener proxy in
 /// place so traffic fails closed while the watchdog re-dials).
 ///
 /// The registry write itself is Windows-only (`reg.exe` does not exist on
-/// the test host, so `apply()` fails closed); the snapshot consumption is
-/// what is asserted. The full controller-level path is listed as not-done.
+/// the test host, so `apply()` fails closed); Phase 4 keeps the snapshot
+/// when the write-back fails, so on this host it must survive `stop()`
+/// for a later retry — that retention is what is asserted. The full
+/// controller-level path is listed as not-done.
 void main() {
   group('WindowsEngine.stop() restores the system proxy', () {
     late Directory dir;
@@ -55,11 +57,13 @@ void main() {
       ).toJson()));
     }
 
-    test('stop() consumes a leftover proxy snapshot', () async {
+    test('stop() restores a leftover proxy snapshot', () async {
       await plantSnapshot();
       expect(await snapshotFile().exists(), isTrue);
       await WindowsEngine.instance.stop();
-      expect(await snapshotFile().exists(), isFalse);
+      // Deleted only after a verified write-back; the write fails
+      // on a non-Windows host, so the snapshot is kept for retry.
+      expect(await snapshotFile().exists(), !Platform.isWindows);
       expect(WindowsEngine.instance.phase, engine_state.EnginePhase.disconnected);
     });
 
@@ -68,9 +72,10 @@ void main() {
       await WindowsEngine.instance.stop(keepBlock: true);
       expect(await snapshotFile().exists(), isTrue);
       expect(WindowsEngine.instance.phase, engine_state.EnginePhase.disconnected);
-      // The next plain stop — the user disconnect — restores it.
+      // The next plain stop — the user disconnect — restores it
+      // (kept on this host, where the write-back cannot land).
       await WindowsEngine.instance.stop();
-      expect(await snapshotFile().exists(), isFalse);
+      expect(await snapshotFile().exists(), !Platform.isWindows);
     });
 
     test('stop() with no snapshot is a no-op, not a crash', () async {

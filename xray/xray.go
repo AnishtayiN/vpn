@@ -44,6 +44,12 @@ func Version() string {
 	return core.Version()
 }
 
+// ErrAlreadyRunning is returned by Start when an instance is already up.
+// The caller must Stop first (or keep the running config) — silently
+// reporting success for a config that never took effect is how a stale
+// tunnel survives a settings change.
+var ErrAlreadyRunning = errors.New("xray is already running")
+
 // Controller runs one Xray instance at a time.
 type Controller struct {
 	mu       sync.Mutex
@@ -64,12 +70,14 @@ func (c *Controller) IsRunning() bool {
 }
 
 // Start starts an instance from the JSON config, with the TUN device tunFd
-// (0: none, for proxy mode). Does nothing while one is running.
+// (0: none, for proxy mode). Returns ErrAlreadyRunning while one is up;
+// the fd stays owned by the caller (the VpnService) in every outcome —
+// this package never closes it.
 func (c *Controller) Start(config string, tunFd int32) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.instance != nil {
-		return nil
+		return ErrAlreadyRunning
 	}
 	os.Setenv(envTunFd, strconv.Itoa(int(tunFd)))
 
@@ -86,7 +94,15 @@ func (c *Controller) Start(config string, tunFd int32) error {
 		return fmt.Errorf("startup failed: %w", err)
 	}
 	c.instance = instance
-	c.stats = instance.GetFeature(stats.ManagerType()).(stats.Manager)
+	// Checked assertion: a config without the stats feature must not
+	// panic here — a Go panic aborts the whole app process and cannot
+	// be caught from Kotlin. Traffic counters then report an error
+	// while the tunnel itself keeps running.
+	if mgr, ok := instance.GetFeature(stats.ManagerType()).(stats.Manager); ok {
+		c.stats = mgr
+	} else {
+		c.stats = nil
+	}
 	return nil
 }
 
@@ -100,6 +116,9 @@ func (c *Controller) Stop() {
 	c.instance.Close()
 	c.instance = nil
 	c.stats = nil
+	// Do not leave a stale TUN fd number for the next Start to inherit
+	// (the number may have been reused by an unrelated socket by then).
+	os.Setenv(envTunFd, "0")
 }
 
 // counter reads one named counter of the running instance, or 0 when the

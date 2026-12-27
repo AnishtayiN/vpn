@@ -10,6 +10,10 @@ import 'chain_proxy.dart';
 import 'warp.dart';
 import 'windows_tun.dart';
 
+/// Outcome of one poll in the Xray connect wait — see
+/// [XrayEngine.waitDecision].
+enum XrayWaitDecision { waiting, running, failed }
+
 /// Xray-core beside Aether: the second engine of VoidrauVPN.
 ///
 /// Android runs it in-process (gomobile `xray.aar`, TUN fd handed over by
@@ -240,6 +244,27 @@ class XrayEngine {
     }
   }
 
+  /// Whether a connect wait should keep waiting, succeed, or fail
+  /// fast. Phase 4: the controller waited the full 120 s even when
+  /// the core had already died. `exited` (Windows child process) and
+  /// a *new* error (Android native side — its lastError can be stale
+  /// from a previous attempt, hence [initialError]) fail fast;
+  /// `running == false` alone does not, because Android's
+  /// VpnService legitimately reports not-running while it starts.
+  /// Pure, for unit tests.
+  static XrayWaitDecision waitDecision(
+    Map<String, dynamic> status, {
+    String? initialError,
+  }) {
+    if (status['running'] == true) return XrayWaitDecision.running;
+    if (status['exited'] == true) return XrayWaitDecision.failed;
+    final error = '${status['error'] ?? ''}'.trim();
+    if (error.isNotEmpty && error != (initialError ?? '').trim()) {
+      return XrayWaitDecision.failed;
+    }
+    return XrayWaitDecision.waiting;
+  }
+
   /// Status map: `{'running': bool, 'version': String}`. Empty when the
   /// platform has no Xray build. On Windows, `running` tracks the child
   /// process and `version` is read once from `xray.exe version`.
@@ -248,6 +273,9 @@ class XrayEngine {
     if (Platform.isWindows) {
       return {
         'running': _proc != null && !_procExited,
+        // The child died on its own: the connect wait fails fast on
+        // this instead of polling a corpse for 120 s.
+        'exited': _procExited,
         'version': await _windowsVersion(),
         if (_lastError.isNotEmpty) 'error': _lastError,
       };

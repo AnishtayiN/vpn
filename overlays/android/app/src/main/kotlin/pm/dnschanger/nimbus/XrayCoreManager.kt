@@ -1,13 +1,14 @@
 package pm.dnschanger.nimbus
 
-import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import io.flutter.plugin.common.MethodChannel
+import java.security.MessageDigest
 import xray.Controller
 import xray.Xray
 
@@ -58,6 +59,27 @@ object XrayCoreManager {
 
     @Volatile
     private var filesDirPath: String? = null
+
+    /** Hash of the config the running instance was actually started with.
+     *  A start request is only a no-op success when its hash matches;
+     *  a different config stop-then-starts instead of silently keeping
+     *  the stale tunnel (the Go side likewise returns ErrAlreadyRunning). */
+    @Volatile
+    private var runningConfigHash: String? = null
+
+    @Volatile
+    private var runningKey: String? = null
+
+    /** TUN fd the running instance reads from (0: proxy mode). The same
+     *  config on a different fd is NOT already running — the new TUN
+     *  would blackhole if the core kept reading the old one. */
+    @Volatile
+    private var runningTunFd: Int = 0
+
+    private fun configHash(text: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     /** Creates the controller and points Xray at the app's files dir (geo
      * files and certificates). Called once, on first use. */
@@ -110,16 +132,24 @@ object XrayCoreManager {
         }
     }
 
-    fun start(activity: Activity, config: String, mode: String, killSwitch: Boolean, result: MethodChannel.Result) {
-        if (running) {
+    fun start(context: Context, config: String, mode: String, killSwitch: Boolean, result: MethodChannel.Result) {
+        val key = configHash(mode + "\n" + config)
+        if (running && key == runningKey) {
             result.success(null)
             return
+        }
+        if (running && mode == "proxy") {
+            // Config (or mode) changed under a running proxy instance:
+            // stop it first so the new config is what actually runs.
+            // In vpn mode the VpnService owns the TUN and performs the
+            // same stop-then-start in order when the intent arrives.
+            stopController()
         }
         if (config.isBlank()) {
             result.error("xray_config", "empty Xray config", null)
             return
         }
-        val ctx = activity.applicationContext
+        val ctx = context.applicationContext
         if (ensureController(ctx) == null) {
             result.error("xray_unavailable", lastError ?: "Xray core is not linked", null)
             return
@@ -127,6 +157,7 @@ object XrayCoreManager {
         if (mode == "proxy") {
             Thread {
                 val ok = startController(config, 0)
+                if (ok) runningKey = key
                 mainHandler.post {
                     if (ok) result.success(null)
                     else result.error("xray_start", lastError ?: "Xray did not start", null)
@@ -138,7 +169,7 @@ object XrayCoreManager {
         // startController. VPN permission is requested by the app's normal
         // prepare flow (NimbusPlugin "prepareVpn"); refuse clearly if the
         // user has not granted it yet instead of crashing.
-        if (VpnService.prepare(activity) != null) {
+        if (VpnService.prepare(context) != null) {
             lastError = "vpn_permission: grant the VPN permission first"
             result.error("vpn_permission", lastError, null)
             return
@@ -148,7 +179,13 @@ object XrayCoreManager {
             .putExtra(XrayVpnService.EXTRA_CONFIG, config)
             .putExtra(XrayVpnService.EXTRA_KILL, killSwitch)
         try {
-            ctx.startForegroundService(intent)
+            // startForegroundService is API 26+; minSdk is 24.
+            if (Build.VERSION.SDK_INT >= 26) {
+                ctx.startForegroundService(intent)
+            } else {
+                ctx.startService(intent)
+            }
+            runningKey = key
         } catch (e: Exception) {
             lastError = "xray_service: ${e.message}"
             Log.e(TAG, "Could not start XrayVpnService", e)
@@ -168,26 +205,45 @@ object XrayCoreManager {
      */
     @Synchronized
     fun startController(config: String, tunFd: Int): Boolean {
-        if (running) return true
-        val c = controller ?: return false
+        val hash = configHash(config)
+        if (running && hash == runningConfigHash && tunFd == runningTunFd) return true
+        val c = controller ?: run {
+            lastError = "xray_unavailable: Xray core is not linked"
+            return false
+        }
+        if (running) {
+            // Different config under a running instance: stop-then-start
+            // so success below means THIS config is running.
+            stopController()
+        }
         return try {
             c.start(config, tunFd)
             running = true
+            runningConfigHash = hash
+            runningTunFd = tunFd
             lastError = null
             Log.i(TAG, "Xray started (tunFd=$tunFd)")
             true
         } catch (e: Exception) {
+            // Go returns ErrAlreadyRunning when an instance is up; that
+            // is only a success when it is running this exact config.
+            if (e.message?.contains("already running") == true &&
+                hash == runningConfigHash
+            ) {
+                running = true
+                return true
+            }
             lastError = "xray_start: ${e.message}"
             Log.e(TAG, "Xray start failed", e)
             false
         }
     }
 
-    fun stop(activity: Activity) {
+    fun stop(context: Context) {
         stopController()
         try {
-            activity.applicationContext.stopService(
-                Intent(activity.applicationContext, XrayVpnService::class.java),
+            context.applicationContext.stopService(
+                Intent(context.applicationContext, XrayVpnService::class.java),
             )
         } catch (_: Exception) {
         }
@@ -201,6 +257,9 @@ object XrayCoreManager {
         } catch (_: Exception) {
         }
         running = false
+        runningConfigHash = null
+        runningKey = null
+        runningTunFd = 0
     }
 
     /** Called by the VpnService once the Xray instance is really up. */
@@ -212,6 +271,9 @@ object XrayCoreManager {
     /** Called by the VpnService once the instance and the TUN are down. */
     fun onStopped() {
         running = false
+        runningConfigHash = null
+        runningKey = null
+        runningTunFd = 0
     }
 
     @Suppress("UNUSED_PARAMETER")

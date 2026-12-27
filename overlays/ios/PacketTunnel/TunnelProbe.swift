@@ -53,7 +53,8 @@ final class TunnelProbe {
             self.send(Data(request.utf8)) {
                 self.read(12) { header in
                     let text = String(decoding: header, as: UTF8.self)
-                    self.finish(text.hasPrefix("HTTP/1.1 200") || text.hasPrefix("HTTP/1.0 200"))
+                    self.finish(text.hasPrefix("HTTP/1.1 200") || text.hasPrefix("HTTP/1.0 200")
+                        || text.hasPrefix("HTTP/1.1 204") || text.hasPrefix("HTTP/1.0 204"))
                 }
             }
         }
