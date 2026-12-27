@@ -8,6 +8,11 @@ Telegram channel (releases, install files, notes and support): **[t.me/Voidrau](
 
 ---
 
+## What's New in v1.10.1 (تغییرات نسخه ۱.۱۰.۱)
+
+- **Aether core updated to v2.5.0** for Android 10+ and Windows; Android 7–9 keeps the v2.3.0 Legacy APK. Faster scan/connect, gool NAT64 exit, handshake-via Psiphon (h3), HTTP/3 opener and multi-SNI settings, Tor through a local password proxy, certificate checks for Zero Trust/bridge downloads, and Android Tor/Psiphon fixes.
+- **هستهٔ Aether به v2.5.0 به‌روزرسانی شد** (اندروید ۱۰ به بالا و ویندوز)؛ اندروید ۷ تا ۹ همان APK قدیمی با هستهٔ 2.3.0 را نگه می‌دارد. اسکن و اتصال سریع‌تر، خروجی NAT64 برای gool، دست‌دهی از راه Psiphon، بازکنندهٔ HTTP/3 و SNI چندتایی، Tor از پروکسی محلی رمزدار و بررسی گواهی دانلود بریج‌ها.
+
 ## What's New — Xray engine
 
 - **Second engine beside Aether:** Xray-core for Worker/VLESS (your own Cloudflare Worker, deployed from the in-app setup wizard with your own API token), WARP (account registered on the device) and Serverless (direct + TLS fragment + UDP noise — no MITM, no CA install), plus chain proxies from links you enter yourself. Aether stays the default. The Android `xray.aar` is built by CI (`xray-android.yml` / the release workflow) and XrayEngine also runs on Windows; see `docs/xray-release-notes.md` and `CHANGELOG.md`.
@@ -162,12 +167,19 @@ wire, and its own default is protocol aware: 1280 on QUIC, 1500 on the TCP
 carrier. Overriding it is rarely needed, which is why the default is “let the
 core decide”.
 
-### Tunnel core 2.4.0 (2.3.0 on Android 7-9)
+### Tunnel core 2.5.0 (2.3.0 on Android 7-9)
 
-`scripts/pins.json` pins Aether **v2.4.0** — and, under `aether_legacy_*`,
-**v2.3.0** for the legacy Android build (and the iOS source revision built
-from it). The release workflow builds both Android variants: the modern
-build (minSdk 29) with 2.4.0 and the legacy build (minSdk 24) with 2.3.0.
+`scripts/pins.json` pins Aether **v2.5.0** — and, under `aether_legacy_*`,
+**v2.3.0** for the legacy Android build. The iOS source revision is the
+v2.5.0 tag commit. The release workflow builds both Android variants: the
+modern build (minSdk 29) with 2.5.0 and the legacy build (minSdk 24) with
+2.3.0. New in 2.5.0 and exposed in the app: handshake-via Psiphon (h3,
+Smart Connect's last rung), gool NAT64 exit (NL/GB/FI/US/off), the HTTP/3
+opener (STUN/QUIC v2), multi-name MASQUE SNI, and Tor through a local
+password-authenticated SOCKS5 proxy. Certificates are checked for Zero
+Trust sign-in and bridge downloads (`--insecure` is never passed), a wrong
+bind is a hard error (binds are validated before launch), and a dead
+upstream proxy fails closed instead of falling back to direct.
 What the app uses from it:
 
 - **exit lock** — `AETHER_EXIT_LOC` / `AETHER_EXIT_LOC_SECS` (see above);
@@ -384,11 +396,14 @@ If no bridge can create the adapter, the app reports each bridge's exit status a
 (`AETHER_MASQUE_MTU`، صفر = خودکار) اندازهٔ روی سیم است و پیش‌فرض خود هسته هوشمند است: ۱۲۸۰ روی
 QUIC و ۱۵۰۰ روی TCP.
 
-### هستهٔ تونل 2.4.0 (2.3.0 در اندروید ۷ تا ۹)
+### هستهٔ تونل 2.5.0 (2.3.0 در اندروید ۷ تا ۹)
 
-`scripts/pins.json` نسخهٔ Aether را روی **v2.4.0** ثابت می‌کند — و با کلیدهای
-`aether_legacy_*`، نسخهٔ **v2.3.0** را برای بیلد قدیمی اندروید نگه می‌دارد
-(و revision مبدأ برای iOS). آنچه
+`scripts/pins.json` نسخهٔ Aether را روی **v2.5.0** ثابت می‌کند — و با کلیدهای
+`aether_legacy_*`، نسخهٔ **v2.3.0** را برای بیلد قدیمی اندروید نگه می‌دارد.
+revision مبدأ iOS هم کامیت تگ v2.5.0 است. تازه‌های 2.5.0 در برنامه:
+دست‌دهی از راه Psiphon (فقط h3، آخرین تلاش اتصال هوشمند)، خروجی NAT64
+برای gool، بازکنندهٔ HTTP/3، SNI چندتایی و Tor از پروکسی محلی رمزدار.
+گواهی‌ها بررسی می‌شوند و پروکسی مرده مستقیم نمی‌رود. آنچه
 برنامه از آن استفاده می‌کند: **قفل کشور خروجی** داخل هسته، **پرش دوم** با Psiphon/Tor
 (`chain`/`reverse`/`only`) با منطقه، حالت CDN و پورت‌های اختصاصی، **شمارنده‌های ترافیک**
 (`AETHER_STATS`) که تنها منبع آمار در ویندوز و خوراک نمای زنده است، **پروفایل سرعت** و
