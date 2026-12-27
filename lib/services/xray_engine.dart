@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import '../models/settings.dart';
 import 'app_log.dart';
 import 'chain_proxy.dart';
+import 'install_layout.dart';
 import 'warp.dart';
 import 'windows_tun.dart';
 
@@ -85,28 +86,13 @@ class XrayEngine {
   /// Where `xray.exe` lives: next to the app exe in an install, the dev
   /// sidecar dir in a source run — the same resolution the Aether core
   /// uses. Null when neither exists (a broken/old install).
-  static File? windowsBinary() {
-    final exeDir = File(Platform.resolvedExecutable).parent.path;
-    final installed = File(p.join(exeDir, 'xray.exe'));
-    if (installed.existsSync()) return installed;
-    final sidecar = File(p.join(
-        Directory.current.path, 'third_party', 'windows', 'xray.exe'));
-    if (sidecar.existsSync()) return sidecar;
-    return null;
-  }
+  static File? windowsBinary() => InstallLayout.binary('xray.exe');
 
   /// Per-user writable dir for the generated config (mirrors
   /// `WindowsEngine.runtimeDir` — the config carries the Worker UUID /
   /// WARP keys, so it must never sit next to the exe under Program
   /// Files, and it is deleted on stop).
-  static String get _windowsRuntimeDir {
-    final base = Platform.environment['LOCALAPPDATA'] ??
-        Platform.environment['APPDATA'] ??
-        Directory.systemTemp.path;
-    final dir = Directory(p.join(base, 'VoidrauVPN'));
-    dir.createSync(recursive: true);
-    return dir.path;
-  }
+  static String get _windowsRuntimeDir => InstallLayout.runtimeDir();
 
   String get _configPath => p.join(_windowsRuntimeDir, 'xray.json');
 

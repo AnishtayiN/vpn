@@ -11,6 +11,7 @@ import 'app_log.dart';
 import 'async_lock.dart';
 import 'core_args.dart';
 import 'elevated_handshake.dart';
+import 'install_layout.dart';
 import 'remote_config.dart';
 import 'socks_probe.dart';
 import 'split.dart';
@@ -468,12 +469,7 @@ class WindowsEngine {
   /// core then dies on startup — the classic "connect spins forever".
   String get runtimeDir {
     if (_runDir.isNotEmpty) return _runDir;
-    final base = Platform.environment['LOCALAPPDATA'] ??
-        Platform.environment['APPDATA'] ??
-        Directory.systemTemp.path;
-    final dir = Directory(p.join(base, 'VoidrauVPN'));
-    dir.createSync(recursive: true);
-    _runDir = dir.path;
+    _runDir = InstallLayout.runtimeDir();
     return _runDir;
   }
 
@@ -503,14 +499,9 @@ class WindowsEngine {
     _emit();
 
     final exeDir = File(Platform.resolvedExecutable).parent.path;
-    final coreFile = File(p.join(exeDir, 'aether.exe'));
-    if (!coreFile.existsSync()) {
-      // Fall back to the sidecar directory used in development.
-      final sidecar = File(p.join(Directory.current.path, 'third_party',
-          'windows', 'aether.exe'));
-      if (!sidecar.existsSync()) {
-        throw FileSystemException('aether.exe not found', coreFile.path);
-      }
+    if (InstallLayout.binary('aether.exe') == null) {
+      throw FileSystemException(
+          'aether.exe not found', p.join(exeDir, 'aether.exe'));
     }
 
     _socksPort = settings.socksPort;
@@ -532,9 +523,7 @@ class WindowsEngine {
     // directory is the exe dir — ours is runtimeDir — so point at them
     // explicitly when they are there. Without them Psiphon dies at startup
     // and Tor can only use plain bridges.
-    final ptDir = coreFile.existsSync()
-        ? p.join(exeDir, 'pt')
-        : p.join(Directory.current.path, 'third_party', 'windows', 'pt');
+    final ptDir = InstallLayout.ptDir();
     final psiphonBin = File(p.join(ptDir, 'psiphon-tunnel-core.exe'));
     if (psiphonBin.existsSync()) {
       env['AETHER_PSIPHON_BIN'] = psiphonBin.path;
@@ -544,10 +533,7 @@ class WindowsEngine {
       env['AETHER_TOR_PT'] = 'obfs4=${lyrebirdBin.path}';
       env['AETHER_TOR_PT_DIR'] = ptDir;
     }
-    final corePath = coreFile.existsSync()
-        ? coreFile.path
-        : p.join(Directory.current.path, 'third_party', 'windows',
-            'aether.exe');
+    final corePath = InstallLayout.binary('aether.exe')!.path;
     // Heal a machine already stuck with an orphaned helper (crash,
     // force-close, or an older build): a leftover psiphon holds the
     // BoltDB datastore lock in runtimeDir and the new core's psiphon
@@ -1359,25 +1345,19 @@ class WindowsEngine {
   /// [start] (installed layout first, dev sidecar as fallback).
   List<String> _helperExePaths() {
     final exeDir = File(Platform.resolvedExecutable).parent.path;
-    final installed = File(p.join(exeDir, 'aether.exe')).existsSync();
-    final corePath = installed
-        ? p.join(exeDir, 'aether.exe')
-        : p.join(
-            Directory.current.path, 'third_party', 'windows', 'aether.exe');
-    final ptDir = installed
-        ? p.join(exeDir, 'pt')
-        : p.join(Directory.current.path, 'third_party', 'windows', 'pt');
+    final installed = InstallLayout.isInstalledLayout;
+    String sibling(String name) => installed
+        ? p.join(exeDir, name)
+        : p.join(Directory.current.path, 'third_party', 'windows', name);
+    final ptDir = InstallLayout.ptDir();
     return [
-      corePath,
+      sibling('aether.exe'),
       p.join(ptDir, 'psiphon-tunnel-core.exe'),
       p.join(ptDir, 'lyrebird.exe'),
       // The Xray core is a sibling sidecar: an orphaned xray.exe would
       // hold the SOCKS port against the next launch exactly like an
       // orphaned psiphon holds its datastore.
-      installed
-          ? p.join(exeDir, 'xray.exe')
-          : p.join(Directory.current.path, 'third_party', 'windows',
-              'xray.exe'),
+      sibling('xray.exe'),
     ];
   }
 

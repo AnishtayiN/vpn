@@ -36,13 +36,20 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
     super.initState();
     _lastLogCount = widget.controller.logs.length;
     widget.controller.addListener(_onControllerChanged);
+    widget.controller.logTick.addListener(_onLogTick);
   }
 
   @override
   void dispose() {
     widget.controller.removeListener(_onControllerChanged);
+    widget.controller.logTick.removeListener(_onLogTick);
     _logScroll.dispose();
     super.dispose();
+  }
+
+  void _onLogTick() {
+    if (mounted) setState(() {});
+    _onControllerChanged();
   }
 
   void _onControllerChanged() {
