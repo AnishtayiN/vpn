@@ -40,6 +40,7 @@ class ForceUpdatePage extends StatelessWidget {
                       style: const TextStyle(
                           fontSize: 22, fontWeight: FontWeight.w800)),
                   Text('v${c.runningVersion}',
+                      textDirection: TextDirection.ltr,
                       style:
                           TextStyle(color: VoidrauTheme.mutedOf(context))),
                 ],
@@ -139,8 +140,7 @@ class ForceUpdatePage extends StatelessWidget {
                 c.installStarted
                     ? s.updateReadyInstalling
                     : c.downloading
-                        ? s.installingUpdate
-                            .replaceAll('%SUM%', '${c.downloadPercent}%')
+                        ? s.installingUpdate(c.downloadPercent)
                         : c.downloadFailed
                             ? s.updateDownloadFailed
                             : s.installNow,
@@ -172,10 +172,11 @@ class ForceUpdatePage extends StatelessWidget {
               const SizedBox(height: 6),
               Text(
                 '${c.downloadPercent}%',
-                style: const TextStyle(
+                textDirection: TextDirection.ltr,
+                style: TextStyle(
                     fontWeight: FontWeight.w800,
                     fontSize: 15,
-                    color: VoidrauColors.cyan),
+                    color: Theme.of(context).colorScheme.primary),
               ),
             ],
             const SizedBox(height: 14),
@@ -214,9 +215,7 @@ class ForceUpdatePage extends StatelessWidget {
                         ),
                         const SizedBox(height: 4),
                         SelectableText(
-                          s.isFa
-                              ? 'آیدی کانال: ${AppInfo.telegramHandle}'
-                              : 'Channel ID: ${AppInfo.telegramHandle}',
+                          s.channelId(AppInfo.telegramHandle),
                           style: const TextStyle(
                               fontWeight: FontWeight.w600, fontSize: 12),
                         ),
@@ -281,9 +280,7 @@ class ForceUpdatePage extends StatelessWidget {
             ),
             const SizedBox(height: 12),
             SelectableText(
-              s.isFa
-                  ? 'برای دریافت نسخه جدید به کانال تلگرام مراجعه کنید:\n${AppInfo.telegramHandle}\n${AppInfo.telegramUrl}'
-                  : 'Get the new build from the Telegram channel:\n${AppInfo.telegramHandle}\n${AppInfo.telegramUrl}',
+              s.forceGetNewBuild(AppInfo.telegramHandle, AppInfo.telegramUrl),
               style: TextStyle(
                   color: VoidrauTheme.mutedOf(context),
                   fontSize: 12,
@@ -314,7 +311,8 @@ class ForceUpdatePage extends StatelessWidget {
         style: TextStyle(
           fontSize: 12,
           fontWeight: FontWeight.w600,
-          color: highlight ? VoidrauColors.cyan : null,
+          color:
+              highlight ? Theme.of(context).colorScheme.primary : null,
         ),
       ),
     );

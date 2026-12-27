@@ -13,6 +13,7 @@ import '../../services/socks_probe.dart';
 import '../../services/split.dart';
 import '../../services/vpn_controller.dart';
 import '../../theme/voidrau_theme.dart';
+import '../widgets/format.dart';
 
 class DiagnosticsPage extends StatefulWidget {
   const DiagnosticsPage({super.key, required this.controller});
@@ -66,12 +67,6 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
         lower.contains('timeout');
   }
 
-  List<LogLine> get _visibleLogs {
-    final logs = widget.controller.logs;
-    if (!_errorsOnly) return logs;
-    return logs.where((l) => _isError(l.text)).toList();
-  }
-
   void _copyReport(BuildContext context, VpnController c, S s) {
     final snap = c.snapshot;
     final tun = c.tunInfo;
@@ -97,7 +92,7 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
       buffer.writeln('Egress: ${tun["egress"] ?? "—"}');
     }
     buffer.writeln(
-        'Download: ${_fmt(snap.downloadBytes)} | Upload: ${_fmt(snap.uploadBytes)}');
+        'Download: ${formatBytes(snap.downloadBytes)} | Upload: ${formatBytes(snap.uploadBytes)}');
     buffer.writeln('\n--- Recent Logs (${c.logs.length}) ---');
     final recent =
         c.logs.length > 30 ? c.logs.sublist(c.logs.length - 30) : c.logs;
@@ -116,6 +111,14 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
     final snap = c.snapshot;
     final tun = c.tunInfo;
     final tunBlocked = tun['error'] ?? '—';
+    // Phase 6: filter once per build. The log ListView used to re-run this
+    // O(n) filter for itemCount and again for every row built (O(n^2) per
+    // rebuild, on every log line).
+    final visibleLogs = _errorsOnly
+        ? c.logs.where((l) => _isError(l.text)).toList()
+        : c.logs;
+    final splitSummary = SplitRules.summary(c.settings,
+        fa: s.isFa, android: Platform.isAndroid);
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
       children: [
@@ -224,18 +227,13 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
           _cell(s.exitLock, CoreLaunch.exitLoc(c.settings) ?? s.off),
           _cell(
             s.splitTitle,
-            SplitRules.summary(c.settings,
-                    fa: s.isFa, android: Platform.isAndroid)
-                .isEmpty
-                ? s.splitNone
-                : SplitRules.summary(c.settings,
-                    fa: s.isFa, android: Platform.isAndroid),
+            splitSummary.isEmpty ? s.splitNone : splitSummary,
           ),
           _cell(s.secondHop, _hopLabel(s, c.settings)),
           _cell(
             s.liveSpeed,
-            '${s.download} ${_rate(c.rate.downBytesPerSec)}  ·  '
-            '${s.upload} ${_rate(c.rate.upBytesPerSec)}',
+            '${s.download} ${formatRate(c.rate.downBytesPerSec)}  ·  '
+            '${s.upload} ${formatRate(c.rate.upBytesPerSec)}',
           ),
           _cell(s.exitIp, snap.ip.isEmpty ? '—' : snap.ip),
           _cell(
@@ -257,8 +255,8 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
           _cell(s.httpProxy,
               c.settings.httpProxy ? c.settings.httpBind : s.off),
           _cell('SOCKS5', c.settings.socksBind),
-          _cell(s.download, _fmt(snap.downloadBytes)),
-          _cell(s.upload, _fmt(snap.uploadBytes)),
+          _cell(s.download, formatBytes(snap.downloadBytes)),
+          _cell(s.upload, formatBytes(snap.uploadBytes)),
           _cell(s.endpoint, snap.endpoint.isEmpty ? s.endpointAuto : snap.endpoint),
         ]),
         const SizedBox(height: 16),
@@ -293,13 +291,13 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
           ),
           child: ListView.builder(
             controller: _logScroll,
-            itemCount: _visibleLogs.length,
+            itemCount: visibleLogs.length,
             itemBuilder: (context, i) {
-              final line = _visibleLogs[i];
+              final line = visibleLogs[i];
               return Text(
                 '[${_hhmmss(line.at)}] ${line.text}',
                 style: const TextStyle(
-                  fontFamily: 'Consolas',
+                  fontFamily: 'Consolas', fontFamilyFallback: ['monospace'],
                   fontSize: 12,
                   height: 1.35,
                   color: Color(0xFFB8D4C8),
@@ -433,14 +431,6 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
     );
   }
 
-  static String _rate(double bytesPerSec) {
-    if (bytesPerSec < 1024) return '${bytesPerSec.round()} B/s';
-    if (bytesPerSec < 1024 * 1024) {
-      return '${(bytesPerSec / 1024).toStringAsFixed(0)} KB/s';
-    }
-    return '${(bytesPerSec / (1024 * 1024)).toStringAsFixed(1)} MB/s';
-  }
-
   Widget _cell(String k, String v) {
     return Container(
       padding: const EdgeInsets.all(12),
@@ -490,19 +480,6 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
       return st.hasSecondHop ? '$mode + ${hop(st.secondHop)}' : mode;
     }
     return hop(st.secondHop);
-  }
-
-  /// m10: byte counts formatted like the Connect page (1.2 MB, not 1234567).
-  static String _fmt(int bytes) {
-    if (bytes <= 0) return '—';
-    const units = ['B', 'KB', 'MB', 'GB'];
-    var v = bytes.toDouble();
-    var i = 0;
-    while (v >= 1024 && i < units.length - 1) {
-      v /= 1024;
-      i++;
-    }
-    return '${v.toStringAsFixed(v >= 10 || i == 0 ? 0 : 1)} ${units[i]}';
   }
 
   String _hhmmss(DateTime t) =>

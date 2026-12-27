@@ -14,7 +14,8 @@ import '../../services/warp.dart';
 import '../../theme/voidrau_theme.dart';
 import 'chain_proxies_page.dart';
 
-/// Setup wizard for the Xray modes (Android only).
+/// Setup wizard for the Xray modes (Android and Windows — the platforms
+/// XrayEngine.supported covers; iOS keeps using Aether).
 ///
 /// One page per account, in order:
 ///   1. pick the mode (Worker / WARP / Serverless),
@@ -70,27 +71,21 @@ class _SetupWizardPageState extends State<SetupWizardPage> {
   }
 
   void _fail(Object e) {
+    // Callers reach here after long awaits (token check, deploy, WARP
+    // registration); the page may be gone by then.
+    if (!mounted) return;
     final s = c.s;
-    final msg = e is CloudflareException ? e.message : e.toString();
     final String text;
-    if (msg.contains('Enter your API token') ||
-        msg.contains('Token missing')) {
-      text = s.wizardTokenRequired;
-    } else if (msg.contains('Global API Key')) {
-      text = s.wizardGlobalKey;
-    } else if (msg.contains("doesn't look like")) {
-      text = s.wizardTokenInvalid;
-    } else if (msg.contains('Could not attach')) {
-      text = s.wizardDomainAttachFailed;
-    } else if (e is SocketException ||
-        msg.contains('SocketException') ||
-        msg.contains('Failed host lookup') ||
-        msg.contains('Connection refused') ||
-        msg.contains('Network is unreachable')) {
+    if (e is CloudflareException) {
+      text = switch (e.code) {
+        CloudflareErrorCode.tokenRequired => s.wizardTokenRequired,
+        CloudflareErrorCode.globalKey => s.wizardGlobalKey,
+        CloudflareErrorCode.tokenInvalid => s.wizardTokenInvalid,
+        CloudflareErrorCode.domainAttach => s.wizardDomainAttachFailed,
+        CloudflareErrorCode.api => s.wizardApiFailed,
+      };
+    } else if (e is SocketException) {
       text = s.wizardNetworkFailed;
-    } else if (msg.contains('Cloudflare API error') ||
-        e is CloudflareException) {
-      text = s.wizardApiFailed;
     } else {
       text = s.wizardGenericFailed;
     }
@@ -129,6 +124,7 @@ class _SetupWizardPageState extends State<SetupWizardPage> {
         api.close();
       }
       if (accounts.isEmpty) throw const CloudflareException('No accounts');
+      if (!mounted) return;
       setState(() {
         _busy = false;
         _status = '';
@@ -282,7 +278,7 @@ class _SetupWizardPageState extends State<SetupWizardPage> {
         ],
       ),
     );
-    if (ok != true) return;
+    if (ok != true || !mounted) return;
     await SecureStore.deleteCloudflareToken();
     await SecureStore.deleteWorkerUuid();
     st.workerDomain = '';
@@ -305,12 +301,17 @@ class _SetupWizardPageState extends State<SetupWizardPage> {
   @override
   Widget build(BuildContext context) {
     final s = c.s;
-    if (!Platform.isAndroid) {
+    // XrayEngine.supported is Android + Windows; gating on Android alone
+    // dead-ended Windows users who reached this page from Settings.
+    if (!Platform.isAndroid && !Platform.isWindows) {
       return Scaffold(
         appBar: AppBar(title: Text(s.xrayTitle)),
         body: Padding(
           padding: const EdgeInsets.all(20),
-          child: Text(s.xrayAndroidOnly,
+          child: Text(
+              s.isFa
+                  ? 'حالت‌های Xray فعلاً روی اندروید و ویندوز هستند؛ روی این سیستم‌عامل Aether کار می‌کند.'
+                  : 'Xray modes run on Android and Windows for now; this OS keeps using Aether.',
               style: TextStyle(
                   color: VoidrauTheme.mutedOf(context), height: 1.6)),
         ),

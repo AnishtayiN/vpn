@@ -103,12 +103,24 @@ class _OrbButtonState extends State<OrbButton>
         (i) => Color.lerp(_fromColors[i], _toColors[i], _fade.value)!,
       );
 
-  /// The idle glow should not run forever: repeat() only while the phase is
-  /// visually live (busy or connected); disconnected/error freeze the last
-  /// frame, which saves battery on the always-on home screen.
+  /// Phase 6: repeat() only while a transition is in flight (busy, or the
+  /// brief disconnecting). Connected is the steady state the user stares
+  /// at for hours — it used to animate at 60 fps with two blur masks per
+  /// frame; now it freezes on the last frame (after the 400 ms palette
+  /// fade) like disconnected/error already did.
   void _updateAnimation() {
-    final live = widget.phase != EnginePhase.disconnected &&
-        widget.phase != EnginePhase.error;
+    final live = switch (widget.phase) {
+      EnginePhase.connecting ||
+      EnginePhase.scanning ||
+      EnginePhase.reconnecting ||
+      EnginePhase.preparing ||
+      EnginePhase.disconnecting =>
+        true,
+      EnginePhase.connected ||
+      EnginePhase.disconnected ||
+      EnginePhase.error =>
+        false,
+    };
     if (live) {
       _c.repeat();
     } else {
@@ -166,76 +178,80 @@ class _OrbButtonState extends State<OrbButton>
       button: true,
       label: '${widget.label}. ${widget.hint}',
       onTap: widget.onTap,
-      child: AnimatedBuilder(
-        animation: Listenable.merge([_c, _fade]),
-        builder: (context, _) {
-          final colors = _currentColors;
-          return GestureDetector(
-            onTap: () {
-              HapticFeedback.mediumImpact();
-              widget.onTap();
-            },
-            onTapDown: (_) => setState(() => _pressed = true),
-            onTapUp: (_) => setState(() => _pressed = false),
-            onTapCancel: () => setState(() => _pressed = false),
-            child: AnimatedScale(
-              scale: _pressed ? 0.93 : 1.0,
-              duration: const Duration(milliseconds: 120),
-              child: SizedBox(
-                width: widget.size,
-                height: widget.size,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: SweepGradient(
-                      colors: [...colors, colors.first],
-                      transform: busy
-                          ? GradientRotation(_c.value * 6.283)
-                          : const GradientRotation(-0.6),
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: (connected
-                                ? VoidrauColors.cyan
-                                : VoidrauColors.coral)
-                            .withValues(alpha: 0.35),
-                        blurRadius: 42,
-                        spreadRadius: 2,
+      // Phase 6: isolate the orb's repaint (glow shadow + mercury blurs)
+      // from the rest of the Connect page while it animates.
+      child: RepaintBoundary(
+        child: AnimatedBuilder(
+          animation: Listenable.merge([_c, _fade]),
+          builder: (context, _) {
+            final colors = _currentColors;
+            return GestureDetector(
+              onTap: () {
+                HapticFeedback.mediumImpact();
+                widget.onTap();
+              },
+              onTapDown: (_) => setState(() => _pressed = true),
+              onTapUp: (_) => setState(() => _pressed = false),
+              onTapCancel: () => setState(() => _pressed = false),
+              child: AnimatedScale(
+                scale: _pressed ? 0.93 : 1.0,
+                duration: const Duration(milliseconds: 120),
+                child: SizedBox(
+                  width: widget.size,
+                  height: widget.size,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: SweepGradient(
+                        colors: [...colors, colors.first],
+                        transform: busy
+                            ? GradientRotation(_c.value * 6.283)
+                            : const GradientRotation(-0.6),
                       ),
-                    ],
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.all(8),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        gradient: LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: widget.mercury
-                              ? [
-                                  colors[(_c.value * colors.length).floor() %
-                                      colors.length],
-                                  colors.last,
-                                  colors.first,
-                                ]
-                              : colors,
+                      boxShadow: [
+                        BoxShadow(
+                          color: (connected
+                                  ? VoidrauColors.cyan
+                                  : VoidrauColors.coral)
+                              .withValues(alpha: 0.35),
+                          blurRadius: 42,
+                          spreadRadius: 2,
                         ),
+                      ],
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.all(8),
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          gradient: LinearGradient(
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                            colors: widget.mercury
+                                ? [
+                                    colors[(_c.value * colors.length).floor() %
+                                        colors.length],
+                                    colors.last,
+                                    colors.first,
+                                  ]
+                                : colors,
+                          ),
+                        ),
+                        child: widget.mercury
+                            ? CustomPaint(
+                                painter:
+                                    _MercuryPainter(t: _c.value, colors: colors),
+                                child: inner,
+                              )
+                            : inner,
                       ),
-                      child: widget.mercury
-                          ? CustomPaint(
-                              painter:
-                                  _MercuryPainter(t: _c.value, colors: colors),
-                              child: inner,
-                            )
-                          : inner,
                     ),
                   ),
                 ),
               ),
-            ),
-          );
-        },
+            );
+          },
+        ),
       ),
     );
   }

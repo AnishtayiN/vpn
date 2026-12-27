@@ -27,6 +27,11 @@ class _ModeCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Theme primary is cyan on dark and the dark teal 0xFF0E6E8A on light,
+    // so selected text/icons keep contrast in both themes (raw cyan on the
+    // light scaffold is ~1.7:1). This is the accentOf(context) role; the
+    // helper itself belongs in lib/theme/voidrau_theme.dart.
+    final accent = Theme.of(context).colorScheme.primary;
     final card = InkWell(
       onTap: enabled ? onTap : null,
       borderRadius: BorderRadius.circular(14),
@@ -35,13 +40,11 @@ class _ModeCard extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         decoration: BoxDecoration(
           color: selected
-              ? VoidrauColors.cyan.withValues(alpha: 0.12)
+              ? accent.withValues(alpha: 0.12)
               : VoidrauTheme.surfaceOf(context),
           borderRadius: BorderRadius.circular(14),
           border: Border.all(
-            color: selected
-                ? VoidrauColors.cyan
-                : VoidrauTheme.lineOf(context),
+            color: selected ? accent : VoidrauTheme.lineOf(context),
             width: selected ? 2 : 1,
           ),
         ),
@@ -50,9 +53,8 @@ class _ModeCard extends StatelessWidget {
             Icon(
               icon,
               size: 22,
-              color: selected
-                  ? VoidrauColors.cyan
-                  : VoidrauTheme.mutedOf(context),
+              color:
+                  selected ? accent : VoidrauTheme.mutedOf(context),
             ),
             const SizedBox(width: 10),
             Expanded(
@@ -66,7 +68,7 @@ class _ModeCard extends StatelessWidget {
                       fontWeight: FontWeight.w700,
                       fontSize: 14,
                       color: selected
-                          ? VoidrauColors.cyan
+                          ? accent
                           : Theme.of(context).colorScheme.onSurface,
                     ),
                   ),
@@ -84,11 +86,7 @@ class _ModeCard extends StatelessWidget {
               ),
             ),
             if (selected)
-              const Icon(
-                Icons.check_circle,
-                size: 20,
-                color: VoidrauColors.cyan,
-              ),
+              Icon(Icons.check_circle, size: 20, color: accent),
           ],
         ),
       ),
@@ -104,13 +102,16 @@ class _ModeGrid extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Fixed aspect overflowed at large text scales: grow the cells with
+    // the user's text scale instead (ratio shrinks = taller cells).
+    final scale = MediaQuery.textScalerOf(context).scale(1).clamp(1.0, 2.0);
     return GridView.count(
       crossAxisCount: 2,
       shrinkWrap: true,
       physics: const NeverScrollableScrollPhysics(),
       mainAxisSpacing: 8,
       crossAxisSpacing: 8,
-      childAspectRatio: 2.4,
+      childAspectRatio: 2.4 / scale,
       children: children,
     );
   }
@@ -131,7 +132,7 @@ class XrayModeCards extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final s = S(Localizations.localeOf(context).languageCode);
+    final s = S.of(context);
     return _ModeGrid(
       children: [
         _ModeCard(
@@ -188,7 +189,7 @@ class ProtocolCards extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final s = S(Localizations.localeOf(context).languageCode);
+    final s = S.of(context);
     return _ModeGrid(
       children: [
         _ModeCard(

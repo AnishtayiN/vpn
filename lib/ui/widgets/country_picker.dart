@@ -210,7 +210,9 @@ class CountryPickerEntryRow extends StatelessWidget {
                     ),
                   ),
                   Icon(
-                    Icons.chevron_right,
+                    Directionality.of(context) == TextDirection.rtl
+                        ? Icons.chevron_left
+                        : Icons.chevron_right,
                     color: VoidrauTheme.mutedOf(context),
                   ),
                 ],

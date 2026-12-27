@@ -19,8 +19,12 @@ import 'country_picker_screen.dart';
 import 'split_page.dart';
 
 class ConfigPage extends StatefulWidget {
-  const ConfigPage({super.key, required this.controller});
+  const ConfigPage({super.key, required this.controller, this.onShowSplit});
   final VpnController controller;
+
+  /// Switches the shell to the existing Split tab. Null when the page is
+  /// used standalone, in which case the split button pushes the page.
+  final VoidCallback? onShowSplit;
 
   @override
   State<ConfigPage> createState() => _ConfigPageState();
@@ -43,8 +47,17 @@ class _ConfigPageState extends State<ConfigPage> {
 
   @override
   void dispose() {
-    _persistDebounce?.cancel();
+    // Flush a pending edit instead of dropping it with the timer.
+    if (_persistDebounce?.isActive ?? false) {
+      _persistDebounce!.cancel();
+      widget.controller.persist();
+    }
     super.dispose();
+  }
+
+  void _persistNow() {
+    _persistDebounce?.cancel();
+    widget.controller.persist();
   }
 
   void _persistSoon() {
@@ -286,19 +299,14 @@ class _ConfigPageState extends State<ConfigPage> {
         c.persist();
       }),
       _label(s.endpoint),
-      TextFormField(
-        initialValue: st.endpoint,
-        decoration: InputDecoration(
-          hintText: s.endpointAuto,
-          filled: true,
-          fillColor: VoidrauTheme.surfaceOf(context),
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-        ),
+      _SyncedTextField(
+        value: st.endpoint,
+        hintText: s.endpointAuto,
         onChanged: (v) {
           st.endpoint = v;
           _persistSoon();
         },
-        onFieldSubmitted: (_) => c.persist(),
+        onSubmitted: _persistNow,
       ),
     ];
   }
@@ -355,23 +363,16 @@ class _ConfigPageState extends State<ConfigPage> {
           },
         ),
         _label(s.exitAskAfter),
-        TextFormField(
-          initialValue: '${(st.exitAskAfter / 60).round()}',
-          keyboardType: TextInputType.number,
+        _SyncedNumberField(
+          value: (st.exitAskAfter / 60).round(),
+          min: 1,
+          max: 9999,
           enabled: !xray,
-          onChanged: (v) {
-            final m = int.tryParse(v) ?? 3;
-            st.exitAskAfter = (m < 1 ? 1 : m) * 60;
-            _persistSoon();
-          },
-          onFieldSubmitted: (_) => c.persist(),
-          decoration: InputDecoration(
-            filled: true,
-            fillColor: VoidrauTheme.surfaceOf(context),
-            border:
-                OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-            helperText: s.exitPromptTitle(c.exitFilterLabel),
-          ),
+          isFa: s.isFa,
+          helperText: s.exitPromptTitle(c.exitFilterLabel),
+          onChanged: (v) => st.exitAskAfter = v * 60,
+          onPersistSoon: _persistSoon,
+          onPersistNow: _persistNow,
         ),
       ],
       const SizedBox(height: 12),
@@ -590,20 +591,14 @@ class _ConfigPageState extends State<ConfigPage> {
                 ],
                 const SizedBox(height: 4),
                 _label(s.torCountry),
-                TextFormField(
-                  initialValue: st.torCountry,
+                _SyncedTextField(
+                  value: st.torCountry,
+                  helperText: s.torCountryHelp,
                   onChanged: (v) {
                     st.torCountry = v;
                     _persistSoon();
                   },
-                  onFieldSubmitted: (_) => c.persist(),
-                  decoration: InputDecoration(
-                    helperText: s.torCountryHelp,
-                    filled: true,
-                    fillColor: VoidrauTheme.surfaceOf(context),
-                    border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8)),
-                  ),
+                  onSubmitted: _persistNow,
                 ),
               ],
               SwitchListTile(
@@ -708,9 +703,13 @@ class _ConfigPageState extends State<ConfigPage> {
       Padding(
         padding: const EdgeInsets.only(top: 8),
         child: OutlinedButton.icon(
-          onPressed: () => Navigator.of(context).push(
-            MaterialPageRoute(builder: (_) => SplitPage(controller: c)),
-          ),
+          // Split already has its own tab in the shell; pushing a second
+          // copy here stacked two SplitPages with diverging state.
+          onPressed: widget.onShowSplit ??
+              () => Navigator.of(context).push(
+                    MaterialPageRoute(
+                        builder: (_) => SplitPage(controller: c)),
+                  ),
           icon: const Icon(Icons.alt_route_rounded, size: 18),
           label: Text(s.splitTitle),
         ),
@@ -762,51 +761,35 @@ class _ConfigPageState extends State<ConfigPage> {
         },
       ),
       _label(s.socksPort),
-      TextFormField(
-        initialValue: '${st.socksPort}',
-        keyboardType: TextInputType.number,
-        onChanged: (v) {
-          st.socksPort = (int.tryParse(v) ?? 1819).clamp(1024, 65535);
-          _persistSoon();
-        },
-        onFieldSubmitted: (_) => c.persist(),
-        decoration: InputDecoration(
-          filled: true,
-          fillColor: VoidrauTheme.surfaceOf(context),
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-        ),
+      _SyncedNumberField(
+        value: st.socksPort,
+        min: 1024,
+        max: 65535,
+        isFa: s.isFa,
+        onChanged: (v) => st.socksPort = v,
+        onPersistSoon: _persistSoon,
+        onPersistNow: _persistNow,
       ),
       _label(s.keepalive),
-      TextFormField(
-        initialValue: '${st.keepalive}',
-        keyboardType: TextInputType.number,
-        onChanged: (v) {
-          st.keepalive = (int.tryParse(v) ?? 5).clamp(1, 3600);
-          _persistSoon();
-        },
-        onFieldSubmitted: (_) => c.persist(),
-        decoration: InputDecoration(
-          filled: true,
-          fillColor: VoidrauTheme.surfaceOf(context),
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-        ),
+      _SyncedNumberField(
+        value: st.keepalive,
+        min: 1,
+        max: 3600,
+        isFa: s.isFa,
+        onChanged: (v) => st.keepalive = v,
+        onPersistSoon: _persistSoon,
+        onPersistNow: _persistNow,
       ),
       _label(s.tunMtu),
-      TextFormField(
-        initialValue: '${st.tunMtu}',
-        keyboardType: TextInputType.number,
-        onChanged: (v) {
-          st.tunMtu = (int.tryParse(v) ?? 1400).clamp(576, 65535);
-          _persistSoon();
-        },
-        onFieldSubmitted: (_) => c.persist(),
-        decoration: InputDecoration(
-          filled: true,
-          fillColor: VoidrauTheme.surfaceOf(context),
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-          helperText: s.mtuHelp,
-          helperMaxLines: 3,
-        ),
+      _SyncedNumberField(
+        value: st.tunMtu,
+        min: 576,
+        max: 65535,
+        isFa: s.isFa,
+        helperText: s.mtuHelp,
+        onChanged: (v) => st.tunMtu = v,
+        onPersistSoon: _persistSoon,
+        onPersistNow: _persistNow,
       ),
       _label(s.logLevel),
       _dropdown(st.logLevel, const {
@@ -820,19 +803,14 @@ class _ConfigPageState extends State<ConfigPage> {
         c.persist();
       }),
       _label(s.stallTimeout),
-      TextFormField(
-        initialValue: '${st.stallTimeout}',
-        keyboardType: TextInputType.number,
-        onChanged: (v) {
-          st.stallTimeout = (int.tryParse(v) ?? 90).clamp(15, 600);
-          _persistSoon();
-        },
-        onFieldSubmitted: (_) => c.persist(),
-        decoration: InputDecoration(
-          filled: true,
-          fillColor: VoidrauTheme.surfaceOf(context),
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-        ),
+      _SyncedNumberField(
+        value: st.stallTimeout,
+        min: 15,
+        max: 600,
+        isFa: s.isFa,
+        onChanged: (v) => st.stallTimeout = v,
+        onPersistSoon: _persistSoon,
+        onPersistNow: _persistNow,
       ),
     ];
   }
@@ -953,6 +931,196 @@ class _ConfigPageState extends State<ConfigPage> {
         fillColor: VoidrauTheme.surfaceOf(context),
         border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
       ),
+    );
+  }
+}
+
+/// A text settings field with its own controller, synced to the stored
+/// [value] whenever it changes elsewhere (reset replaces the whole
+/// settings object) while the field is not being edited. The old
+/// `initialValue:` fields kept showing the pre-reset text.
+class _SyncedTextField extends StatefulWidget {
+  const _SyncedTextField({
+    required this.value,
+    required this.onChanged,
+    required this.onSubmitted,
+    this.hintText,
+    this.helperText,
+  });
+
+  final String value;
+  final ValueChanged<String> onChanged;
+  final VoidCallback onSubmitted;
+  final String? hintText;
+  final String? helperText;
+
+  @override
+  State<_SyncedTextField> createState() => _SyncedTextFieldState();
+}
+
+class _SyncedTextFieldState extends State<_SyncedTextField> {
+  late final TextEditingController _controller;
+  final FocusNode _focus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.value);
+  }
+
+  @override
+  void didUpdateWidget(_SyncedTextField old) {
+    super.didUpdateWidget(old);
+    if (!_focus.hasFocus && _controller.text != widget.value) {
+      _controller.text = widget.value;
+    }
+  }
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextFormField(
+      controller: _controller,
+      focusNode: _focus,
+      onChanged: widget.onChanged,
+      onFieldSubmitted: (_) => widget.onSubmitted(),
+      decoration: InputDecoration(
+        hintText: widget.hintText,
+        helperText: widget.helperText,
+        filled: true,
+        fillColor: VoidrauTheme.surfaceOf(context),
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+      ),
+    );
+  }
+}
+
+/// A numeric settings field with its own controller, synced to the stored
+/// [value] whenever it changes elsewhere (reset, another page) while the
+/// field is not being edited.
+///
+/// Typing never stores a clamped guess: an in-range value is stored (and
+/// debounce-persisted by the caller) as soon as it parses, an out-of-range
+/// or empty value stores nothing and is flagged with error text on blur /
+/// submit. The old per-keystroke clamp stored e.g. 1024 while the field
+/// still showed "2".
+class _SyncedNumberField extends StatefulWidget {
+  const _SyncedNumberField({
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.isFa,
+    required this.onChanged,
+    required this.onPersistSoon,
+    required this.onPersistNow,
+    this.enabled = true,
+    this.helperText,
+  });
+
+  final int value;
+  final int min;
+  final int max;
+  final bool isFa;
+  final bool enabled;
+  final String? helperText;
+  final ValueChanged<int> onChanged;
+  final VoidCallback onPersistSoon;
+  final VoidCallback onPersistNow;
+
+  @override
+  State<_SyncedNumberField> createState() => _SyncedNumberFieldState();
+}
+
+class _SyncedNumberFieldState extends State<_SyncedNumberField> {
+  late final TextEditingController _controller;
+  final FocusNode _focus = FocusNode();
+  bool _showError = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: '${widget.value}');
+    _focus.addListener(_onFocusChange);
+  }
+
+  @override
+  void didUpdateWidget(_SyncedNumberField old) {
+    super.didUpdateWidget(old);
+    if (!_focus.hasFocus && _controller.text != '${widget.value}') {
+      _controller.text = '${widget.value}';
+      _showError = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _focus.removeListener(_onFocusChange);
+    _focus.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  int? get _parsed => int.tryParse(_controller.text.trim());
+
+  bool get _valid {
+    final n = _parsed;
+    return n != null && n >= widget.min && n <= widget.max;
+  }
+
+  void _onFocusChange() {
+    if (_focus.hasFocus) return;
+    if (_valid) {
+      widget.onChanged(_parsed!);
+      widget.onPersistSoon();
+      if (_showError) setState(() => _showError = false);
+    } else if (!_showError) {
+      setState(() => _showError = true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextFormField(
+      controller: _controller,
+      focusNode: _focus,
+      enabled: widget.enabled,
+      keyboardType: TextInputType.number,
+      // Numbers are LTR even in the Persian UI.
+      textDirection: TextDirection.ltr,
+      decoration: InputDecoration(
+        helperText: widget.helperText,
+        helperMaxLines: 3,
+        errorText: _showError
+            ? S(widget.isFa ? 'fa' : 'en')
+                .numberRangeError(widget.min, widget.max)
+            : null,
+        filled: true,
+        fillColor: VoidrauTheme.surfaceOf(context),
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+      ),
+      onChanged: (v) {
+        final n = int.tryParse(v.trim());
+        if (n != null && n >= widget.min && n <= widget.max) {
+          widget.onChanged(n);
+          widget.onPersistSoon();
+          if (_showError) setState(() => _showError = false);
+        }
+      },
+      onFieldSubmitted: (_) {
+        if (_valid) {
+          widget.onChanged(_parsed!);
+          widget.onPersistNow();
+          if (_showError) setState(() => _showError = false);
+        } else {
+          setState(() => _showError = true);
+        }
+      },
     );
   }
 }

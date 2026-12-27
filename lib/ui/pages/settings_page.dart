@@ -59,10 +59,10 @@ class SettingsPage extends StatelessWidget {
               child: Text(s.language,
                   style: TextStyle(color: VoidrauTheme.mutedOf(context))),
             ),
-            _seg(st.language.name, const {
-              'system': 'System',
-              'en': 'English',
-              'fa': 'فارسی',
+            _seg(st.language.name, {
+              'system': s.langSystem,
+              'en': s.langEnglish,
+              'fa': s.langPersian,
             }, (v) {
               st.language =
                   LanguageChoice.values.firstWhere((e) => e.name == v);
@@ -93,12 +93,16 @@ class SettingsPage extends StatelessWidget {
               ListTile(
                 title: Text(s.battery),
                 subtitle: Text(s.batteryHelp),
-                trailing: const Icon(Icons.chevron_right),
+                trailing: Icon(Directionality.of(context) == TextDirection.rtl
+                    ? Icons.chevron_left
+                    : Icons.chevron_right),
                 onTap: () => c.engine.openBatterySettings(),
               ),
             ListTile(
               title: Text(s.vpnSettings),
-              trailing: const Icon(Icons.chevron_right),
+              trailing: Icon(Directionality.of(context) == TextDirection.rtl
+                  ? Icons.chevron_left
+                  : Icons.chevron_right),
               onTap: () => c.engine.openSystemVpnSettings(),
             ),
           ],
@@ -165,9 +169,7 @@ class SettingsPage extends StatelessWidget {
             if (Platform.isIOS)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Text(s.isFa
-                    ? 'نصب و به‌روزرسانی نسخهٔ iOS فقط از TestFlight یا App Store انجام می‌شود؛ فایل APK یا EXE روی آیفون نصب نمی‌شود.'
-                    : 'Install and update iOS builds using TestFlight or the App Store, not APK/EXE downloads.'),
+                child: Text(s.iosInstallNote),
               ),
             ListTile(
               title: Text(s.currentVersion),
@@ -205,7 +207,8 @@ class SettingsPage extends StatelessWidget {
                 Padding(
                   padding: const EdgeInsets.only(bottom: 8),
                   child: Text(s.updateAvailable,
-                      style: const TextStyle(color: VoidrauColors.cyan)),
+                      style: TextStyle(
+                          color: Theme.of(context).colorScheme.primary)),
                 ),
               if (u?.notes.isNotEmpty == true)
                 Container(
@@ -293,9 +296,7 @@ class SettingsPage extends StatelessWidget {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  s.isFa
-                      ? 'آیدی کانال: ${AppInfo.telegramHandle} — ${AppInfo.telegramUrl}'
-                      : 'Channel ID: ${AppInfo.telegramHandle} — ${AppInfo.telegramUrl}',
+                  s.channelIdLine(AppInfo.telegramHandle, AppInfo.telegramUrl),
                   style: TextStyle(
                       fontSize: 12, color: VoidrauTheme.mutedOf(context)),
                 ),

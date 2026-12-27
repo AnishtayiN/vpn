@@ -1,7 +1,15 @@
+import 'package:flutter/widgets.dart' show BuildContext, Localizations;
+
 import '../data/jalali.dart';
 
 class S {
   S(this.languageCode);
+
+  /// The one accessor UI code should use: strings follow the locale the
+  /// MaterialApp actually resolved, not a second copy of the choice.
+  static S of(BuildContext context) =>
+      S(Localizations.localeOf(context).languageCode);
+
   final String languageCode;
   bool get isFa => languageCode == 'fa';
 
@@ -87,8 +95,9 @@ class S {
   String get updateAvailable => isFa ? 'نسخه جدید آماده است' : 'Update available';
   String get updateFailed => isFa ? 'بررسی ناموفق بود' : 'Update check failed';
   String get installNow => isFa ? 'دانلود و نصب خودکار' : 'Download & install now';
-  String get installingUpdate =>
-      isFa ? 'در حال دانلود… %SUM%' : 'Downloading… %SUM%';
+  String numberRangeError(int min, int max) => isFa ? 'عددی بین $min تا $max وارد کنید' : 'Enter a number between $min and $max';
+  String installingUpdate(int percent) =>
+      isFa ? 'در حال دانلود… $percent٪' : 'Downloading… $percent%';
   String get updateReadyInstalling => isFa
       ? 'دانلود کامل شد — نصب شروع شد'
       : 'Download complete — installation started';
@@ -190,9 +199,12 @@ class S {
   String get scanThorough => isFa ? 'عمیق' : 'Thorough';
   String get scanStealth => isFa ? 'پنهان' : 'Stealth';
   String get scanIronclad => isFa ? 'قطعی' : 'Ironclad';
+  // Product story: the app is open source, but connecting needs a license
+  // (free 24h trial via the Telegram bot, then paid) — this note must not
+  // promise "completely free, no account" against the license gate.
   String get freeNote => isFa
-      ? 'کاملاً رایگان و متن‌باز. بدون حساب کاربری و بدون محدودیت ترافیک.'
-      : 'Free and open source. No account and no traffic quota.';
+      ? 'متن‌باز و بدون محدودیت ترافیک. اتصال با لایسنس است — تست رایگان ۲۴ ساعته از ربات تلگرام.'
+      : 'Open source, no traffic quota. Connecting needs a license — free 24h trial via the Telegram bot.';
   String get bypassLan => isFa ? 'دور زدن شبکه محلی' : 'Bypass LAN';
   String get bypassLanHelp => isFa
       ? 'ترافیک 192.168/10/172.16 از تونل نرود'
@@ -438,9 +450,11 @@ class S {
   String get standaloneTorHeavy => isFa
       ? 'Tor سنگین‌ترین حالت است: مصرف داده و باتری بیشتر و سرعت کمتر — فقط وقتی لازم است از آن استفاده کنید.'
       : 'Tor is the heaviest mode: more data and battery, slower — use it only when needed.';
+  // Shown only when CoreLaunch.standaloneHopVerified is false (a core
+  // version nobody has checked yet) — keep the wording conditional.
   String get standaloneUnverified => isFa
-      ? 'بودن Psiphon/Tor در این نسخهٔ هسته هنوز تأیید نشده است. اگر وصل نشد، به حالت معمولی برگردید.'
-      : 'Psiphon/Tor in this core version is not verified yet. If it fails to connect, switch back to Standard.';
+      ? 'حالت‌های مستقل Psiphon/Tor برای این نسخهٔ هسته هنوز بررسی نشده‌اند. اگر وصل نشد، به حالت معمولی برگردید.'
+      : 'Standalone Psiphon/Tor modes have not been verified for this core version yet. If it fails to connect, switch back to Standard.';
   String get standaloneSlow => isFa
       ? 'Psiphon و Tor دیر بالا می‌آیند؛ گاهی تا ۳ دقیقه طول می‌کشد. صبر کنید و اگر نشد، به حالت معمولی برگردید.'
       : 'Psiphon and Tor are slow to start; it can take up to 3 minutes. Wait, and switch back to Standard if it never comes up.';
@@ -456,8 +470,8 @@ class S {
   String connectionModeLine(String engine, String mode) =>
       isFa ? 'حالت اتصال: $engine — $mode' : 'Connection mode: $engine — $mode';
   String get errPsiphonMissing => isFa
-      ? 'فایل کمکی Psiphon در برنامه نیست؛ با نصب نسخهٔ جدید درست می‌شود. اگر این خطا را در نسخهٔ ۱٫۵٫۲ یا جدیدتر دیدید، گزارش را بفرستید.'
-      : 'The Psiphon helper file is missing from the app; installing the new version fixes it. If you see this on v1.5.2 or newer, please send the diagnostics.';
+      ? 'فایل کمکی Psiphon در برنامه نیست؛ با نصب آخرین نسخه درست می‌شود. اگر بعد از به‌روزرسانی هم ماند، گزارش عیب‌یابی را بفرستید.'
+      : 'The Psiphon helper file is missing from the app; installing the latest version fixes it. If it persists after updating, please send the diagnostics.';
   String get errTorNoTransports => isFa
       ? 'Tor نتوانست بریج‌های obfs4 را اجرا کند (فایل کمکی Tor نیست)؛ با نصب نسخهٔ جدید درست می‌شود.'
       : 'Tor could not run its obfs4 bridges (the Tor helper file is missing); installing the new version fixes it.';
@@ -647,14 +661,18 @@ class S {
   String get diagReportCopied => isFa ? 'گزارش عیب‌یابی کپی شد' : 'Diagnostics report copied to clipboard';
   String get dnsLeakTest => isFa ? 'بررسی نشت DNS و IP' : 'DNS & IP Leak Check';
 
-  // ── Xray engine (Android only) ─────────────────────────────────────────
+  // ── Xray engine (Android + Windows; iOS has no Xray build) ────────────
   String get xrayTitle => isFa ? 'حالت‌های Xray' : 'Xray modes';
   String get xrayHelp => isFa
-      ? 'موتور دوم کنار Aether — فقط اندروید. هر حالت جداگانه فعال و خاموش می‌شود و در یک زمان فقط یک تونل باز است. هیچ سرور، ورکر یا کلید آماده‌ای در برنامه نیست.'
-      : 'A second engine beside Aether — Android only. Each mode can be switched on or off separately, and only one tunnel runs at a time. The app ships no server, Worker or key.';
-  String get xrayAndroidOnly => isFa
-      ? 'حالت‌های Xray فعلاً فقط روی اندروید هستند؛ ویندوز و iOS با همان Aether کار می‌کنند.'
-      : 'Xray modes are Android-only for now; Windows and iOS keep using Aether.';
+      ? 'موتور دوم کنار Aether — روی اندروید و ویندوز. هر حالت جداگانه فعال و خاموش می‌شود و در یک زمان فقط یک تونل باز است. هیچ سرور، ورکر یا کلید آماده‌ای در برنامه نیست.'
+      : 'A second engine beside Aether — on Android and Windows. Each mode can be switched on or off separately, and only one tunnel runs at a time. The app ships no server, Worker or key.';
+  String get xrayPlatformNote => isFa
+      ? 'حالت‌های Xray روی اندروید و ویندوز هستند؛ iOS با همان Aether کار می‌کند.'
+      : 'Xray modes run on Android and Windows; iOS keeps using Aether.';
+
+  /// Old name kept for existing callers; the text no longer claims
+  /// Android-only (XrayEngine.supported is Android || Windows).
+  String get xrayAndroidOnly => xrayPlatformNote;
   String get xrayModeLabel => isFa ? 'حالت Xray' : 'Xray mode';
   String get xrayOff => isFa ? 'خاموش (Aether)' : 'Off (Aether)';
   String get xrayWorker => 'Worker';
@@ -956,5 +974,81 @@ class S {
   String hopReverseNote(String hop) => isFa
       ? 'در مسیر معکوس، خروجی نهایی تونل WARP است؛ $hop فقط تونل را حمل می‌کند. برای انتخاب کشور، «زنجیره‌ای» یا «فقط $hop» را انتخاب کنید.'
       : 'With a reverse hop the final exit is the WARP tunnel; $hop only carries it. Choose the chained or standalone mode for a country exit.';
+
+  // ── phase 6: strings moved out of the UI files ─────────────────────────
+  // Language names are endonyms: identical in both locales, kept here so
+  // lib/ui stays free of inline Persian.
+  String get langSystem => isFa ? 'سیستم' : 'System';
+  String get langEnglish => 'English';
+  String get langPersian => 'فارسی';
+  String get iosInstallNote => isFa
+      ? 'نصب و به‌روزرسانی نسخهٔ iOS فقط از TestFlight یا App Store انجام می‌شود؛ فایل APK یا EXE روی آیفون نصب نمی‌شود.'
+      : 'Install and update iOS builds using TestFlight or the App Store, not APK/EXE downloads.';
+  String channelIdLine(String handle, String url) => isFa
+      ? 'آیدی کانال: $handle — $url'
+      : 'Channel ID: $handle — $url';
+  String channelId(String handle) =>
+      isFa ? 'آیدی کانال: $handle' : 'Channel ID: $handle';
+
+  String licenseKeyPasted(String masked) => isFa
+      ? 'کد لایسنس جای‌گذاری شد: $masked'
+      : 'License key pasted: $masked';
+  String licenseKeyDetected(String masked) => isFa
+      ? 'کد لایسنس پیدا و جای‌گذاری شد: $masked'
+      : 'License key detected: $masked';
+  String get licenseKeyNotInClipboard => isFa
+      ? 'کد معتبری در کلیپ‌بورد پیدا نشد'
+      : 'No valid license key found in clipboard';
+  String get licenseKeyNotInClipboardFormat => isFa
+      ? 'کد لایسنس معتبری در کلیپ‌بورد یافت نشد (فرمت: VDRV-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX؛ کدهای قدیمی VDRV-XXXX-XXXX-XXXX هم پذیرفته می‌شوند)'
+      : 'No valid key found in clipboard (format: VDRV-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX; legacy VDRV-XXXX-XXXX-XXXX keys also work)';
+  String get licensePlanPaid =>
+      isFa ? 'خریداری‌شده ویژه ⭐️' : 'Paid Premium';
+  String get licensePlanTrial => isFa ? 'تست رایگان موقت 🎁' : 'Free Trial';
+  String get licenseStatusUpdated => isFa
+      ? 'وضعیت لایسنس با موفقیت بررسی شد'
+      : 'License status updated';
+  String get licenseKeyCopied =>
+      isFa ? 'کد لایسنس کپی شد' : 'License key copied';
+  String licenseExpiryLine(String date) =>
+      isFa ? 'تاریخ انقضا: $date' : 'Expiry: $date';
+  String get paste => isFa ? 'چسباندن' : 'Paste';
+  String get pasteFromClipboard =>
+      isFa ? 'چسباندن از حافظه' : 'Paste from clipboard';
+
+  String get licenseGateTitle =>
+      isFa ? '🔐 فعال‌سازی لایسنس VoidrauVPN' : '🔐 Activate VoidrauVPN';
+  String get licenseGateBody => isFa
+      ? 'برای استفاده از شبکه و اتصال، کد لایسنس خود را وارد نمایید.\n'
+          'تست رایگان ۲۴ ساعته و خرید لایسنس از طریق ربات تلگرام انجام می‌شود.'
+      : 'Enter your license key to connect.\n'
+          'Free 24h trial and licenses are available via the Telegram bot.';
+  String get enterApp => isFa ? 'ورود به برنامه' : 'Enter application';
+  String get recheckStoredLicense =>
+      isFa ? 'بررسی دوباره آخرین لایسنس' : 'Re-check stored license';
+  String get getTrialOrBuyInBot => isFa
+      ? 'دریافت تست رایگان یا خرید از ربات'
+      : 'Get Free Trial / Buy in Bot';
+
+  String get sessionsOfflineSaved => isFa
+      ? 'به اینترنت وصل نیستید — آخرین وضعیت ذخیره‌شده نمایش داده می‌شود'
+      : 'No internet — showing the last saved state';
+
+  String get aboutIosInstallNote => isFa
+      ? 'نصب و به‌روزرسانی iOS از طریق TestFlight یا App Store انجام می‌شود.'
+      : 'iOS installation and updates are managed by TestFlight or the App Store.';
+  String aboutChannelOnly(String handle) => isFa
+      ? 'تمام نسخه‌های جدید، فایل نصبی و توضیحات انتشار فقط در کانال تلگرام منتشر می‌شود: $handle'
+      : 'All new builds, installers and release notes are published only on the Telegram channel: $handle';
+  String get aboutPrivacyTitle => isFa ? 'حریم خصوصی VPN' : 'VPN privacy';
+  String get aboutPrivacyBody => isFa
+      ? 'ترافیک از تونل Cloudflare WARP عبور می‌کند؛ سرویس‌دهنده آدرس IP و درخواست‌های اتصال شما را دریافت می‌کند. کلیدهای اتصال در فضای خصوصی افزونه و تنظیمات روی دستگاه نگه‌داری می‌شوند. تست اتصال با Cloudflare، Mozilla و Google و تشخیص IP با Cloudflare و در صورت نیاز ip-api انجام می‌شود. این بررسی‌ها IP خروجی شما را به مقصد می‌فرستند. گزارش‌ها در حافظهٔ اپ هستند مگر آن‌ها را کپی و به اشتراک بگذارید. این اپ وابستگی رسمی به Cloudflare ندارد.'
+      : 'Traffic uses Cloudflare WARP; the provider receives your IP and connection requests. Connection keys are stored in the extension’s private container and preferences on-device. Connectivity checks contact Cloudflare, Mozilla and Google; exit-IP checks contact Cloudflare and, if needed, ip-api. Those checks reveal your exit IP to their recipients. App diagnostics stay in memory unless you copy/share them. This app is not affiliated with Cloudflare.';
+  String get openSourceLicenses =>
+      isFa ? 'مجوزهای متن‌باز' : 'Open-source licenses';
+
+  String forceGetNewBuild(String handle, String url) => isFa
+      ? 'برای دریافت نسخه جدید به کانال تلگرام مراجعه کنید:\n$handle\n$url'
+      : 'Get the new build from the Telegram channel:\n$handle\n$url';
 }
 

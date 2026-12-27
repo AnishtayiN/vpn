@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
@@ -5,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../../l10n/strings.dart';
 import '../../models/engine_state.dart';
 import '../../models/settings.dart';
+import '../../services/license_service.dart';
 import '../../services/vpn_controller.dart';
 import '../../theme/voidrau_theme.dart';
 import '../widgets/rate_sparkline.dart';
@@ -26,33 +28,70 @@ class SpeedPage extends StatefulWidget {
 }
 
 class _SpeedPageState extends State<SpeedPage> {
-  final List<double> _down = [];
-  final List<double> _up = [];
   double _peakDown = 0;
   double _peakUp = 0;
-  static const int _history = 48;
+  bool _wasConnected = false;
+
+  /// Valid number edits persist 600 ms after the last keystroke (the
+  /// Config page pattern), so leaving the page without pressing "done"
+  /// no longer loses them.
+  Timer? _persistDebounce;
 
   @override
   void initState() {
     super.initState();
-    widget.controller.addListener(_sample);
+    final c = widget.controller;
+    _wasConnected = c.snapshot.phase == EnginePhase.connected;
+    if (_wasConnected) {
+      for (final v in c.rate.downHistory) {
+        if (v > _peakDown) _peakDown = v;
+      }
+      for (final v in c.rate.upHistory) {
+        if (v > _peakUp) _peakUp = v;
+      }
+    }
+    c.addListener(_trackPeaks);
   }
 
   @override
   void dispose() {
-    widget.controller.removeListener(_sample);
+    widget.controller.removeListener(_trackPeaks);
+    // Flush a pending edit instead of dropping it with the timer.
+    if (_persistDebounce?.isActive ?? false) {
+      _persistDebounce!.cancel();
+      widget.controller.persist();
+    }
     super.dispose();
   }
 
-  void _sample() {
-    final rate = widget.controller.rate;
+  void _persistSoon() {
+    _persistDebounce?.cancel();
+    _persistDebounce = Timer(
+        const Duration(milliseconds: 600), () => widget.controller.persist());
+  }
+
+  /// Session peaks only. The graph history itself comes from
+  /// the rate meter's down/up history, appended per real rate
+  /// sample — this page used to append on every controller notify, so
+  /// log lines and other ticks stretched/compressed the time axis.
+  /// Peaks reset when the tunnel disconnects, so a new session does not
+  /// inherit the previous session's peak.
+  void _trackPeaks() {
+    final c = widget.controller;
+    final connected = c.snapshot.phase == EnginePhase.connected;
+    if (!connected) {
+      if (_wasConnected) {
+        _peakDown = 0;
+        _peakUp = 0;
+      }
+      _wasConnected = false;
+      return;
+    }
+    _wasConnected = true;
+    final rate = c.rate;
     if (!rate.hasSample) return;
     if (rate.downBytesPerSec > _peakDown) _peakDown = rate.downBytesPerSec;
     if (rate.upBytesPerSec > _peakUp) _peakUp = rate.upBytesPerSec;
-    _down.add(rate.downBytesPerSec);
-    _up.add(rate.upBytesPerSec);
-    if (_down.length > _history) _down.removeAt(0);
-    if (_up.length > _history) _up.removeAt(0);
   }
 
   @override
@@ -60,6 +99,9 @@ class _SpeedPageState extends State<SpeedPage> {
     final c = widget.controller;
     final s = c.s;
     final st = c.settings;
+    // Same paywall as Config/Settings: trial/referral users can watch
+    // live traffic but cannot change performance settings here either.
+    final locked = !LicenseService.instance.isPaid;
     return AnimatedBuilder(
       animation: c,
       builder: (context, _) {
@@ -72,21 +114,33 @@ class _SpeedPageState extends State<SpeedPage> {
             Text(s.speedHelp,
                 style: TextStyle(
                     color: VoidrauTheme.mutedOf(context), height: 1.45)),
+            if (locked) ...[
+              const SizedBox(height: 8),
+              Text(s.settingsLocked,
+                  style: Theme.of(context).textTheme.bodySmall),
+            ],
             const SizedBox(height: 16),
             _traffic(c, s),
             const SizedBox(height: 14),
             _quality(c, s),
             const SizedBox(height: 18),
-            _profile(c, s, st),
+            _lockedWhen(locked, _profile(c, s, st)),
             const SizedBox(height: 18),
-            _packets(c, s, st),
+            _lockedWhen(locked, _packets(c, s, st)),
             const SizedBox(height: 18),
-            _switches(c, s, st),
+            _lockedWhen(locked, _switches(c, s, st)),
           ],
         );
       },
     );
   }
+
+  /// Inert + dimmed while [locked] (IgnorePointer, so ListView drags
+  /// still scroll — same pattern as the Config page sections).
+  Widget _lockedWhen(bool locked, Widget child) => IgnorePointer(
+        ignoring: locked,
+        child: Opacity(opacity: locked ? 0.55 : 1, child: child),
+      );
 
   // ── connection quality & peak ─────────────────────────────────────────────
 
@@ -138,7 +192,7 @@ class _SpeedPageState extends State<SpeedPage> {
               Text(
                 '$ping ms',
                 style: const TextStyle(
-                  fontFamily: 'Consolas',
+                  fontFamily: 'Consolas', fontFamilyFallback: ['monospace'],
                   fontWeight: FontWeight.w800,
                   fontSize: 14,
                 ),
@@ -231,7 +285,7 @@ class _SpeedPageState extends State<SpeedPage> {
             ],
           ),
           const SizedBox(height: 10),
-          RateSparkline(down: _down, up: _up),
+          RateSparkline(down: c.rate.downHistory, up: c.rate.upHistory),
         ],
       ),
     );
@@ -395,24 +449,19 @@ class _SpeedPageState extends State<SpeedPage> {
   }) {
     return Padding(
       padding: const EdgeInsets.only(top: 10),
-      child: TextFormField(
-        initialValue: '$value',
-        keyboardType: TextInputType.number,
-        decoration: InputDecoration(
-          labelText: label,
-          helperText: help,
-          helperMaxLines: 3,
-          isDense: true,
-          filled: true,
-          fillColor: VoidrauTheme.surfaceOf(context),
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-        ),
-        onChanged: (v) {
-          final n = int.tryParse(v.trim());
-          if (n == null) return;
-          onChanged(n.clamp(min, max));
+      child: _SyncedNumberField(
+        label: label,
+        value: value,
+        help: help,
+        min: min,
+        max: max,
+        isFa: s.isFa,
+        onChanged: onChanged,
+        onPersistSoon: _persistSoon,
+        onPersistNow: () {
+          _persistDebounce?.cancel();
+          c.persist();
         },
-        onFieldSubmitted: (_) => c.persist(),
       ),
     );
   }
@@ -448,5 +497,134 @@ class _SpeedPageState extends State<SpeedPage> {
       i++;
     }
     return '${v.toStringAsFixed(v >= 10 || i == 0 ? 0 : 1)} ${units[i]}';
+  }
+}
+
+/// A numeric settings field with its own controller, synced to the stored
+/// [value] whenever it changes elsewhere (reset, another page) while the
+/// field is not being edited.
+///
+/// Typing never stores a clamped guess: an in-range value is stored (and
+/// debounce-persisted by the caller) as soon as it parses, an out-of-range
+/// or empty value stores nothing and is flagged with error text on blur /
+/// submit. The old per-keystroke clamp stored e.g. 1024 while the field
+/// still showed "2".
+class _SyncedNumberField extends StatefulWidget {
+  const _SyncedNumberField({
+    required this.label,
+    required this.value,
+    required this.help,
+    required this.min,
+    required this.max,
+    required this.isFa,
+    required this.onChanged,
+    required this.onPersistSoon,
+    required this.onPersistNow,
+  });
+
+  final String label;
+  final int value;
+  final String? help;
+  final int min;
+  final int max;
+  final bool isFa;
+  final ValueChanged<int> onChanged;
+  final VoidCallback onPersistSoon;
+  final VoidCallback onPersistNow;
+
+  @override
+  State<_SyncedNumberField> createState() => _SyncedNumberFieldState();
+}
+
+class _SyncedNumberFieldState extends State<_SyncedNumberField> {
+  late final TextEditingController _controller;
+  final FocusNode _focus = FocusNode();
+  bool _showError = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: '${widget.value}');
+    _focus.addListener(_onFocusChange);
+  }
+
+  @override
+  void didUpdateWidget(_SyncedNumberField old) {
+    super.didUpdateWidget(old);
+    // External change (reset / another page): follow it, unless the user
+    // is mid-edit in this field — never clobber their typing.
+    if (!_focus.hasFocus && _controller.text != '${widget.value}') {
+      _controller.text = '${widget.value}';
+      _showError = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _focus.removeListener(_onFocusChange);
+    _focus.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  int? get _parsed => int.tryParse(_controller.text.trim());
+
+  bool get _valid {
+    final n = _parsed;
+    return n != null && n >= widget.min && n <= widget.max;
+  }
+
+  void _onFocusChange() {
+    if (_focus.hasFocus) return;
+    // Blur: validate, and persist a valid value even without "done".
+    if (_valid) {
+      widget.onChanged(_parsed!);
+      widget.onPersistSoon();
+      if (_showError) setState(() => _showError = false);
+    } else if (!_showError) {
+      setState(() => _showError = true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextFormField(
+      controller: _controller,
+      focusNode: _focus,
+      keyboardType: TextInputType.number,
+      // Numbers are LTR even in the Persian UI.
+      textDirection: TextDirection.ltr,
+      decoration: InputDecoration(
+        labelText: widget.label,
+        helperText: widget.help,
+        helperMaxLines: 3,
+        errorText: _showError
+            ? S(widget.isFa ? 'fa' : 'en')
+                .numberRangeError(widget.min, widget.max)
+            : null,
+        isDense: true,
+        filled: true,
+        fillColor: VoidrauTheme.surfaceOf(context),
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+      ),
+      onChanged: (v) {
+        final n = int.tryParse(v.trim());
+        if (n != null && n >= widget.min && n <= widget.max) {
+          widget.onChanged(n);
+          widget.onPersistSoon();
+          if (_showError) setState(() => _showError = false);
+        }
+        // Out of range / empty: store nothing; blur/submit shows why.
+      },
+      onFieldSubmitted: (_) {
+        if (_valid) {
+          widget.onChanged(_parsed!);
+          widget.onPersistNow();
+          if (_showError) setState(() => _showError = false);
+        } else {
+          setState(() => _showError = true);
+        }
+      },
+    );
   }
 }

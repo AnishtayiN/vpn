@@ -33,7 +33,9 @@ class FlagIcon extends StatelessWidget {
     final country = countryFlag(countryCode);
     final w = height * aspect;
     return Semantics(
-      label: countryLabel(countryCode, fa: false),
+      image: true,
+      label: countryLabel(countryCode,
+          fa: Localizations.localeOf(context).languageCode == 'fa'),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(radius),
         child: CustomPaint(

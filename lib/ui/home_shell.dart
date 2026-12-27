@@ -42,8 +42,34 @@ class _HomeShellState extends State<HomeShell> {
   @override
   void initState() {
     super.initState();
+    // Toasts are consumed in a controller listener, not in build: build
+    // can run several times before the post-frame callback clears the
+    // toast, which scheduled the same SnackBar more than once.
+    widget.controller.addListener(_consumeToast);
+    // A toast set before this shell existed still gets shown once.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _consumeToast());
     // Show WireGuard hint on first launch (or until "Don't show again" is checked).
     WidgetsBinding.instance.addPostFrameCallback((_) => _maybeShowWgHint());
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_consumeToast);
+    super.dispose();
+  }
+
+  /// Takes the pending toast (clearing it BEFORE showing, so a rebuild or
+  /// a second notify cannot schedule it again) and shows it once.
+  void _consumeToast() {
+    final c = widget.controller;
+    final toast = c.toast;
+    if (toast == null || toast.isEmpty) return;
+    c.toast = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(toast)));
+    });
   }
 
   Future<void> _maybeShowWgHint() async {
@@ -194,14 +220,6 @@ class _HomeShellState extends State<HomeShell> {
           s.navAbout,
           s.navLicense,
         ];
-        final toast = c.toast;
-        if (toast != null && toast.isNotEmpty) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!context.mounted) return;
-            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(toast)));
-            c.toast = null;
-          });
-        }
         if (c.exitPrompt && !_asking && !_exitPromptScheduled) {
           _exitPromptScheduled = true;
           WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -262,7 +280,12 @@ class _HomeShellState extends State<HomeShell> {
                 controller: c,
                 onShowDiagnostics: () => setState(() => index = 5),
               ),
-              ConfigPage(controller: c),
+              ConfigPage(
+                controller: c,
+                // Split already has its own tab (index 3); Config's split
+                // button switches to it instead of pushing a second copy.
+                onShowSplit: () => setState(() => index = 3),
+              ),
               SpeedPage(controller: c),
               SplitPage(controller: c),
               SettingsPage(controller: c),

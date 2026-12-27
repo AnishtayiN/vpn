@@ -31,7 +31,7 @@ class _LicenseGatePageState extends State<LicenseGatePage> {
     super.dispose();
   }
 
-  S get s => S(Localizations.localeOf(context).languageCode);
+  S get s => S.of(context);
 
   Future<void> _activate({String? explicitKey}) async {
     final rawKey = explicitKey ?? _keyController.text.trim();
@@ -94,10 +94,7 @@ class _LicenseGatePageState extends State<LicenseGatePage> {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
-                s.isFa
-                    ? 'کد لایسنس پیدا و جای‌گذاری شد: ${LicenseService.maskKey(extracted)}'
-                    : 'License key detected: ${LicenseService.maskKey(extracted)}',
-              ),
+                  s.licenseKeyDetected(LicenseService.maskKey(extracted))),
               duration: const Duration(seconds: 2),
             ),
           );
@@ -107,11 +104,7 @@ class _LicenseGatePageState extends State<LicenseGatePage> {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text(
-                s.isFa
-                    ? 'کد لایسنس معتبری در کلیپ‌بورد یافت نشد (فرمت: VDRV-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX؛ کدهای قدیمی VDRV-XXXX-XXXX-XXXX هم پذیرفته می‌شوند)'
-                    : 'No valid key found in clipboard (format: VDRV-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX; legacy VDRV-XXXX-XXXX-XXXX keys also work)',
-              ),
+              content: Text(s.licenseKeyNotInClipboardFormat),
             ),
           );
         }
@@ -150,17 +143,13 @@ class _LicenseGatePageState extends State<LicenseGatePage> {
                 ),
                 const SizedBox(height: 18),
                 Text(
-                  s.isFa ? '🔐 فعال‌سازی لایسنس VoidrauVPN' : '🔐 Activate VoidrauVPN',
+                  s.licenseGateTitle,
                   textAlign: TextAlign.center,
                   style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
                 ),
                 const SizedBox(height: 10),
                 Text(
-                  s.isFa
-                      ? 'برای استفاده از شبکه و اتصال، کد لایسنس خود را وارد نمایید.\n'
-                          'تست رایگان ۲۴ ساعته و خرید لایسنس از طریق ربات تلگرام انجام می‌شود.'
-                      : 'Enter your license key to connect.\n'
-                          'Free 24h trial and licenses are available via the Telegram bot.',
+                  s.licenseGateBody,
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     color: VoidrauTheme.mutedOf(context),
@@ -174,9 +163,11 @@ class _LicenseGatePageState extends State<LicenseGatePage> {
                   textAlign: TextAlign.center,
                   style: const TextStyle(
                     fontFamily: 'Consolas',
+                    fontFamilyFallback: ['monospace'],
                     letterSpacing: 1.2,
                     fontWeight: FontWeight.w600,
                   ),
+                  textDirection: TextDirection.ltr,
                   decoration: InputDecoration(
                     hintText: 'VDRV-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX',
                     filled: true,
@@ -195,9 +186,7 @@ class _LicenseGatePageState extends State<LicenseGatePage> {
                       child: OutlinedButton.icon(
                         onPressed: _busy ? null : _pasteFromClipboard,
                         icon: const Icon(Icons.content_paste_rounded, size: 18),
-                        label: Text(
-                          s.isFa ? 'چسباندن از حافظه' : 'Paste from clipboard',
-                        ),
+                        label: Text(s.pasteFromClipboard),
                       ),
                     ),
                   ],
@@ -374,9 +363,7 @@ class _LicenseGatePageState extends State<LicenseGatePage> {
                           size: 18,
                         ),
                   label: Text(
-                    _busy
-                        ? s.checking
-                        : (s.isFa ? 'ورود به برنامه' : 'Enter application'),
+                    _busy ? s.checking : s.enterApp,
                     style: const TextStyle(fontWeight: FontWeight.w700),
                   ),
                 ),
@@ -384,9 +371,7 @@ class _LicenseGatePageState extends State<LicenseGatePage> {
                 TextButton.icon(
                   onPressed: _busy ? null : _refresh,
                   icon: const Icon(Icons.refresh_rounded, size: 18),
-                  label: Text(
-                    s.isFa ? 'بررسی دوباره آخرین لایسنس' : 'Re-check stored license',
-                  ),
+                  label: Text(s.recheckStoredLicense),
                 ),
                 const SizedBox(height: 14),
                 const Divider(),
@@ -396,9 +381,7 @@ class _LicenseGatePageState extends State<LicenseGatePage> {
                       Links.openBotChecked(context, s.linkOpenFailed),
                   icon: const Icon(Icons.smart_button_rounded, size: 20),
                   label: Text(
-                    s.isFa
-                        ? 'دریافت تست رایگان یا خرید از ربات'
-                        : 'Get Free Trial / Buy in Bot',
+                    s.getTrialOrBuyInBot,
                     style: const TextStyle(fontWeight: FontWeight.w600),
                   ),
                 ),

@@ -31,6 +31,7 @@ class AboutPage extends StatelessWidget {
               Text(s.appName, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
               Text(
                 'v${controller.update?.current ?? AppInfo.version} · ${s.aboutCore} ${AppInfo.core}',
+                textDirection: TextDirection.ltr,
                 style: TextStyle(color: VoidrauTheme.mutedOf(context)),
               ),
               const SizedBox(height: 8),
@@ -72,12 +73,8 @@ class AboutPage extends StatelessWidget {
         const SizedBox(height: 8),
         Text(
           Platform.isIOS
-              ? (s.isFa
-                  ? 'نصب و به‌روزرسانی iOS از طریق TestFlight یا App Store انجام می‌شود.'
-                  : 'iOS installation and updates are managed by TestFlight or the App Store.')
-              : s.isFa
-              ? 'تمام نسخه‌های جدید، فایل نصبی و توضیحات انتشار فقط در کانال تلگرام منتشر می‌شود: ${AppInfo.telegramHandle}'
-              : 'All new builds, installers and release notes are published only on the Telegram channel: ${AppInfo.telegramHandle}',
+              ? s.aboutIosInstallNote
+              : s.aboutChannelOnly(AppInfo.telegramHandle),
           style: TextStyle(
               color: VoidrauTheme.mutedOf(context),
               height: 1.45,
@@ -86,12 +83,10 @@ class AboutPage extends StatelessWidget {
         const Divider(height: 28),
 
         if (Platform.isIOS) ...[
-          Text(s.isFa ? 'حریم خصوصی VPN' : 'VPN privacy',
+          Text(s.aboutPrivacyTitle,
               style: const TextStyle(fontWeight: FontWeight.w700)),
           const SizedBox(height: 6),
-          Text(s.isFa
-              ? 'ترافیک از تونل Cloudflare WARP عبور می‌کند؛ سرویس‌دهنده آدرس IP و درخواست‌های اتصال شما را دریافت می‌کند. کلیدهای اتصال در فضای خصوصی افزونه و تنظیمات روی دستگاه نگه‌داری می‌شوند. تست اتصال با Cloudflare، Mozilla و Google و تشخیص IP با Cloudflare و در صورت نیاز ip-api انجام می‌شود. این بررسی‌ها IP خروجی شما را به مقصد می‌فرستند. گزارش‌ها در حافظهٔ اپ هستند مگر آن‌ها را کپی و به اشتراک بگذارید. این اپ وابستگی رسمی به Cloudflare ندارد.'
-              : 'Traffic uses Cloudflare WARP; the provider receives your IP and connection requests. Connection keys are stored in the extension’s private container and preferences on-device. Connectivity checks contact Cloudflare, Mozilla and Google; exit-IP checks contact Cloudflare and, if needed, ip-api. Those checks reveal your exit IP to their recipients. App diagnostics stay in memory unless you copy/share them. This app is not affiliated with Cloudflare.',
+          Text(s.aboutPrivacyBody,
               style: TextStyle(
                   color: VoidrauTheme.mutedOf(context), height: 1.45)),
           const Divider(height: 28),
@@ -100,7 +95,7 @@ class AboutPage extends StatelessWidget {
           onPressed: () => showLicensePage(context: context,
               applicationName: AppInfo.appName, applicationVersion: AppInfo.version),
           icon: const Icon(Icons.description_outlined),
-          label: Text(s.isFa ? 'مجوزهای متن‌باز' : 'Open-source licenses'),
+          label: Text(s.openSourceLicenses),
         ),
         // ── the tunnel core ──
         Text(s.aboutCore, style: const TextStyle(fontWeight: FontWeight.w700)),

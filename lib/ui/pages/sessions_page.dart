@@ -28,7 +28,7 @@ class _SessionsPageState extends State<SessionsPage> {
     _refresh();
   }
 
-  S get s => S(Localizations.localeOf(context).languageCode);
+  S get s => S.of(context);
 
   Future<void> _refresh() async {
     setState(() {
@@ -40,9 +40,7 @@ class _SessionsPageState extends State<SessionsPage> {
     setState(() {
       _loading = false;
       if (!ok && LicenseService.instance.lastError == 'network') {
-        _error = s.isFa
-            ? 'به اینترنت وصل نیستید — آخرین وضعیت ذخیره‌شده نمایش داده می‌شود'
-            : 'No internet — showing the last saved state';
+        _error = s.sessionsOfflineSaved;
       }
     });
   }
@@ -247,10 +245,11 @@ class _SessionsPageState extends State<SessionsPage> {
                                 ),
                                 child: Text(
                                   s.sessionsThisDevice,
-                                  style: const TextStyle(
+                                  style: TextStyle(
                                     fontSize: 11.5,
                                     fontWeight: FontWeight.w700,
-                                    color: VoidrauColors.cyan,
+                                    color:
+                                        Theme.of(context).colorScheme.primary,
                                   ),
                                 ),
                               ),

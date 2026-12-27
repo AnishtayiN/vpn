@@ -8,6 +8,7 @@ import '../../data/countries.dart';
 import '../../l10n/strings.dart';
 import '../../models/engine_state.dart';
 import '../../models/settings.dart';
+import '../../services/license_service.dart';
 import '../../services/split.dart';
 import '../../services/vpn_controller.dart';
 import '../../services/xray_engine.dart';
@@ -339,6 +340,9 @@ class ConnectPage extends StatelessWidget {
                   const SizedBox(height: 8),
                   XrayModeCards(
                     mode: c.settings.xrayMode,
+                    // Same paywall as Config/Settings: trial users can see
+                    // the selected Xray mode but not change it here either.
+                    enabled: LicenseService.instance.isPaid,
                     onChanged: (mode) {
                       c.settings.xrayMode = mode;
                       c.persist();
@@ -679,7 +683,7 @@ class _HeroCard extends StatelessWidget {
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
-                                      fontFamily: 'Consolas',
+                                      fontFamily: 'Consolas', fontFamilyFallback: ['monospace'],
                                       fontSize: 13,
                                       letterSpacing: 0.3,
                                     ),
@@ -754,7 +758,7 @@ class _HeroCard extends StatelessWidget {
                                   SnackBar(content: Text(s.ipCopied)));
                             },
                       icon: const Icon(Icons.copy, size: 18),
-                      tooltip: s.ipCopied,
+                      tooltip: s.copyIp,
                       constraints: const BoxConstraints(
                           minWidth: 48, minHeight: 48),
                     ),
