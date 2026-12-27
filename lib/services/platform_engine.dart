@@ -523,9 +523,7 @@ class WindowsEngine {
     // directory is the exe dir — ours is runtimeDir — so point at them
     // explicitly when they are there. Without them Psiphon dies at startup
     // and Tor can only use plain bridges.
-    final ptDir = coreFile.existsSync()
-        ? p.join(exeDir, 'pt')
-        : p.join(Directory.current.path, 'third_party', 'windows', 'pt');
+    final ptDir = InstallLayout.ptDir();
     final psiphonBin = File(p.join(ptDir, 'psiphon-tunnel-core.exe'));
     if (psiphonBin.existsSync()) {
       env['AETHER_PSIPHON_BIN'] = psiphonBin.path;
@@ -535,10 +533,7 @@ class WindowsEngine {
       env['AETHER_TOR_PT'] = 'obfs4=${lyrebirdBin.path}';
       env['AETHER_TOR_PT_DIR'] = ptDir;
     }
-    final corePath = coreFile.existsSync()
-        ? coreFile.path
-        : p.join(Directory.current.path, 'third_party', 'windows',
-            'aether.exe');
+    final corePath = InstallLayout.binary('aether.exe')!.path;
     // Heal a machine already stuck with an orphaned helper (crash,
     // force-close, or an older build): a leftover psiphon holds the
     // BoltDB datastore lock in runtimeDir and the new core's psiphon
