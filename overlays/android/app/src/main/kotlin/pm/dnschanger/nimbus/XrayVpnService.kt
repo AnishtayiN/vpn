@@ -12,6 +12,8 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * VpnService sibling of [NimbusVpnService] for the Xray engine only.
@@ -37,37 +39,97 @@ import androidx.core.app.NotificationCompat
  */
 class XrayVpnService : VpnService() {
 
+    /** The TUN fd, owned by this service for its whole life. The Go core
+     *  only borrows the fd number (env xray.tun.fd) and never closes it;
+     *  we close it here, after the core has stopped, so the number can
+     *  never be reused under a still-reading core. */
     @Volatile
     private var tun: ParcelFileDescriptor? = null
 
+    /** Config the live TUN/core pair was started with; null when down
+     *  (including the kill-switch-blocked state, so a retry restarts). */
     @Volatile
-    private var config: String = ""
+    private var activeConfig: String? = null
 
-    @Volatile
-    private var killSwitch: Boolean = true
+    /** Bumped on every start/stop/revoke/destroy. An establish task that
+     *  finds its generation stale tears down what it just made instead
+     *  of resurrecting a tunnel the user already stopped. */
+    private val generation = AtomicLong(0)
+
+    /** Establish/restart work is serialized here: two rapid START intents
+     *  can never establish two TUNs or race the fd handover. */
+    private val work = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "xray-vpn").apply {
+            isDaemon = true
+            setUncaughtExceptionHandler { _, e ->
+                Log.e(TAG, "Xray VPN worker died", e)
+            }
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Promote synchronously on EVERY path, before any dispatch: the
+        // caller used startForegroundService(), and Android kills the
+        // process (ForegroundServiceDidNotStartInTimeException) if
+        // startForeground() is not reached in time — including the
+        // blank-config and stop paths that return immediately.
+        promote()
         when (intent?.action) {
             ACTION_STOP -> {
+                generation.incrementAndGet()
                 stopSelf()
-                return START_NOT_STICKY
             }
-            ACTION_START, null -> {
-                config = intent?.getStringExtra(EXTRA_CONFIG) ?: ""
-                killSwitch = intent?.getBooleanExtra(EXTRA_KILL, true) != false
+            ACTION_START -> {
+                val config = intent.getStringExtra(EXTRA_CONFIG) ?: ""
+                val killSwitch = intent.getBooleanExtra(EXTRA_KILL, true)
                 if (config.isBlank()) {
                     Log.w(TAG, "XrayVpnService started without a config")
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                startForegroundCompat()
-                Thread { establishAndStart() }.start()
+                val gen = generation.incrementAndGet()
+                try {
+                    work.execute { establishAndStart(config, killSwitch, gen) }
+                } catch (_: Exception) {
+                    // Executor already shut down (destroy raced us).
+                    stopSelf()
+                }
+            }
+            else -> {
+                // Null intent (system restart) or unknown action: we have
+                // no config and no fresh consent to reconnect with.
+                Log.w(TAG, "XrayVpnService started without ACTION_START; stopping")
+                stopSelf()
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun establishAndStart() {
+    private fun promote() {
+        try {
+            startForegroundCompat()
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not promote XrayVpnService to foreground", e)
+        }
+    }
+
+    private fun isStale(gen: Long): Boolean = generation.get() != gen
+
+    private fun establishAndStart(config: String, killSwitch: Boolean, gen: Long) {
+        if (isStale(gen)) return
+        if (config == activeConfig && tun != null && XrayCoreManager.running) {
+            // Re-entry with the same config: a second establish would
+            // create a TUN nobody reads (the core is already running on
+            // the first fd) and leak the first fd.
+            Log.i(TAG, "Xray already running with this config; ignoring re-start")
+            return
+        }
+        if (tun != null || activeConfig != null) {
+            // Config change (or retry from the blocked state): stop the
+            // core before closing its TUN, then establish afresh.
+            XrayCoreManager.stopController()
+            closeTun()
+        }
         val builder = Builder()
             .setSession("VoidrauVPN")
             .setMtu(1400)
@@ -97,40 +159,95 @@ class XrayVpnService : VpnService() {
             stopSelf()
             return
         }
-        tun = descriptor
+        if (isStale(gen)) {
+            // Stopped while establishing: this TUN is ours alone, close
+            // it rather than handing it to a core nobody wants anymore.
+            try {
+                descriptor.close()
+            } catch (_: Exception) {
+            }
+            return
+        }
         val fd = try {
             descriptor.detachFd()
         } catch (e: Exception) {
             Log.e(TAG, "Could not detach the TUN fd: ${e.message}")
+            try {
+                descriptor.close()
+            } catch (_: Exception) {
+            }
             stopSelf()
             return
         }
         // Ownership of the detached fd moves back into a ParcelFileDescriptor
-        // so onDestroy can really close it (close() after detachFd() on the
-        // original is a no-op).
-        tun = ParcelFileDescriptor.fromFd(fd)
+        // so closeTun() can really close it (close() after detachFd() on
+        // the original descriptor is a no-op and would leak the fd).
+        tun = try {
+            ParcelFileDescriptor.fromFd(fd)
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not adopt the TUN fd: ${e.message}")
+            try {
+                // adoptFd+close is the raw-fd close (Os.close takes a
+                // FileDescriptor, not the int detachFd returned).
+                ParcelFileDescriptor.adoptFd(fd).close()
+            } catch (_: Exception) {
+            }
+            stopSelf()
+            return
+        }
+        if (isStale(gen)) {
+            closeTun()
+            return
+        }
         if (!XrayCoreManager.startController(config, fd)) {
             if (killSwitch) {
                 // Fail closed: keep the blocking TUN and the foreground
                 // service; traffic dies inside the TUN until the user
                 // disconnects (ACTION_STOP) instead of leaking direct.
+                // activeConfig stays null so a retry restarts cleanly.
                 Log.e(TAG, "Xray core failed — kill switch keeps TUN blocking")
                 return
             }
+            closeTun()
             stopSelf()
             return
         }
+        if (isStale(gen)) {
+            // Stop raced the core start: undo both, in fd-safe order.
+            XrayCoreManager.stopController()
+            closeTun()
+            XrayCoreManager.onStopped()
+            return
+        }
+        activeConfig = config
         XrayCoreManager.onConnected()
         Log.i(TAG, "Xray TUN established, fd=$fd")
     }
 
-    override fun onDestroy() {
-        XrayCoreManager.stopController()
+    private fun closeTun() {
         try {
             tun?.close()
         } catch (_: Exception) {
         }
         tun = null
+        activeConfig = null
+    }
+
+    override fun onRevoke() {
+        // The system (or another VPN app) took the tunnel away: tear
+        // down instead of leaving a core reading a dead fd.
+        Log.w(TAG, "VPN revoked by the system; stopping Xray")
+        generation.incrementAndGet()
+        stopSelf()
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        generation.incrementAndGet()
+        // Core first, fd second: never close the TUN under a live core.
+        XrayCoreManager.stopController()
+        closeTun()
+        work.shutdown()
         XrayCoreManager.onStopped()
         super.onDestroy()
     }

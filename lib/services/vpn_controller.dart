@@ -295,6 +295,115 @@ class VpnController extends ChangeNotifier {
   /// so a cancelled attempt can never land the orb on error afterwards.
   int _generation = 0;
 
+  /// Phase 4 single-flight latches. [busy] used to be set only after
+  /// the async release/license gates (up to ~20 s), so two taps ran
+  /// two attempt loops fighting over ports and routes. The connect
+  /// latch is claimed synchronously — before any await — and shared
+  /// by Aether and Xray, so the two engines can never race either.
+  /// A second call returns the in-flight future instead of starting
+  /// a rival attempt. Teardown gets the same treatment: two
+  /// disconnects (user + force-update, say) share one teardown.
+  Future<void>? _connectInFlight;
+  Future<void>? _teardownInFlight;
+
+  /// Which generation owns [busy]. A superseded attempt finishing
+  /// late must not clear the busy flag of the disconnect/connect
+  /// that replaced it.
+  int _busyOwner = 0;
+
+  /// True while [toggle] is inside its license gate: a second tap
+  /// there is a double-tap, not a cancel (the cancel path opens
+  /// once the attempt itself is running and [busy] is claimed).
+  bool _toggleGateBusy = false;
+
+  /// An attempt is stale when a newer generation exists (cancel /
+  /// disconnect / re-dial) or the user no longer wants the tunnel
+  /// up. Attempt loops check this, not [_wantUp] alone: a cancelled
+  /// attempt whose successor set [_wantUp] back to true must still
+  /// abort instead of fighting its replacement.
+  bool _stale(int gen) => gen != _generation || !_wantUp;
+
+  /// Claims the connect latch synchronously and runs [body] as
+  /// generation `gen`. [busy] is owned by this generation until the
+  /// body settles.
+  Future<void> _claimConnect(Future<void> Function(int gen) body) {
+    final inFlight = _connectInFlight;
+    if (inFlight != null) return inFlight;
+    final gen = ++_generation;
+    _busyOwner = gen;
+    busy = true;
+    notifyListeners();
+    late final Future<void> future;
+    future = () async {
+      try {
+        // Never start on top of a teardown still running. Its
+        // failure is reported to its own caller, not this connect.
+        try {
+          await _teardownInFlight;
+        } catch (_) {}
+        await body(gen);
+      } finally {
+        if (_busyOwner == gen) busy = false;
+        if (identical(_connectInFlight, future)) _connectInFlight = null;
+        notifyListeners();
+      }
+    }();
+    _connectInFlight = future;
+    return future;
+  }
+
+  /// Claims the teardown latch synchronously; see [_claimConnect].
+  /// Deliberately does NOT wait for an in-flight connect: the
+  /// generation bump makes that attempt abort at its next check,
+  /// and waiting would deadlock when the teardown was triggered
+  /// from inside the connect's own release gate (force-update).
+  Future<void> _claimTeardown(Future<void> Function() body) {
+    final inFlight = _teardownInFlight;
+    if (inFlight != null) return inFlight;
+    final gen = ++_generation;
+    _busyOwner = gen;
+    busy = true;
+    late final Future<void> future;
+    future = () async {
+      try {
+        await body();
+      } finally {
+        if (_busyOwner == gen) busy = false;
+        if (identical(_teardownInFlight, future)) _teardownInFlight = null;
+        notifyListeners();
+      }
+    }();
+    _teardownInFlight = future;
+    return future;
+  }
+
+  /// Whether "keep searching" must restart the exit search instead
+  /// of just re-arming the prompt timer. After max-tries exhaustion
+  /// nothing is running ([busy] false, phase error) but [_wantUp]
+  /// stays true for the watchdog — the old `!busy && !_wantUp`
+  /// test therefore never restarted and the button was dead.
+  /// Pure, for unit tests.
+  static bool exitSearchNeedsRestart({
+    required bool busy,
+    required bool wantUp,
+    required EnginePhase phase,
+  }) =>
+      !busy && (!wantUp || phase == EnginePhase.error);
+
+  /// Parses the persisted settings blob, or null when there is none
+  /// or it is corrupt. Phase 4: boot used to `jsonDecode` unguarded,
+  /// so one corrupt write bricked every launch. Pure, for tests.
+  static VpnSettings? tryParseSettings(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return null;
+      return VpnSettings.fromJson(decoded);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// True while a license re-check is actually running, so the orb can show a
   /// brief "checking…" state instead of hanging silently (M1).
   bool licenseChecking = false;
@@ -323,8 +432,15 @@ class VpnController extends ChangeNotifier {
   Future<void> boot() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString('settings');
-    if (raw != null) {
-      settings = VpnSettings.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+    final parsed = tryParseSettings(raw);
+    if (parsed != null) {
+      settings = parsed;
+    } else if (raw != null && raw.isNotEmpty) {
+      // Corrupt settings must not brick boot (Phase 4): fall back to
+      // defaults and clear the bad blob so the next launch is clean
+      // and the next persist() writes a valid one.
+      _log('settings were corrupt — reset to defaults');
+      await prefs.remove('settings');
     }
     if (Platform.isIOS) IosPolicy.normalize(settings);
     // Xray runs on Android and Windows; iOS has no Xray build, so a stale
@@ -493,7 +609,18 @@ class VpnController extends ChangeNotifier {
       final coresCurrent = info.available &&
           coreOnlyUpdate &&
           _coreVersion == info.latest;
-      if (info.available && !coresCurrent) {
+      // Remote-config override (Phase 4): the admin can pause the
+      // force-update gate server-side (`/appconfig` flags
+      // {"forceUpdatePaused": true}) when a release turns out bad,
+      // instead of every client staying retired until a newer
+      // release ships. Default off — behaviour is unchanged until
+      // the flag is set. (Staged rollout percent needs a numeric
+      // config field the Worker does not sanitize yet.)
+      final paused = remoteConfig.flag('forceUpdatePaused');
+      if (paused && info.available) {
+        _log('force-update paused by remote config');
+      }
+      if (info.available && !coresCurrent && !paused) {
         _outdated = true;
         _outdatedVersion = info.latest ?? '';
         _outdatedNotes = info.notes;
@@ -827,22 +954,33 @@ class VpnController extends ChangeNotifier {
   }
 
   Future<void> toggle() async {
-    if (blocked) {
-      toast = s.updateRequiredHeadline;
-      notifyListeners();
-      unawaited(refreshUpdate());
-      return;
-    }
-    // License gate: connecting requires an active (or graced) license.
-    // The verdict is cached (M1): a fresh check (<10 min) or a license far
-    // from expiry is trusted without another 15s network round-trip on
-    // every orb tap.
-    if (snapshot.phase != EnginePhase.connected && !(await _licenseOk())) {
-      toast = LicenseService.instance.lastError == 'session-revoked'
-          ? s.sessionRevokedToast
-          : s.licenseRequiredToast;
-      notifyListeners();
-      return;
+    // A second tap while the license gate is still running is a
+    // double-tap, not a cancel: without this, both taps passed the
+    // gate and the second one cancelled the first one's connect
+    // (Phase 4). The guard lifts before dispatch, so cancelling a
+    // running attempt still works.
+    if (_toggleGateBusy) return;
+    _toggleGateBusy = true;
+    try {
+      if (blocked) {
+        toast = s.updateRequiredHeadline;
+        notifyListeners();
+        unawaited(refreshUpdate());
+        return;
+      }
+      // License gate: connecting requires an active (or graced) license.
+      // The verdict is cached (M1): a fresh check (<10 min) or a license far
+      // from expiry is trusted without another 15s network round-trip on
+      // every orb tap.
+      if (snapshot.phase != EnginePhase.connected && !(await _licenseOk())) {
+        toast = LicenseService.instance.lastError == 'session-revoked'
+            ? s.sessionRevokedToast
+            : s.licenseRequiredToast;
+        notifyListeners();
+        return;
+      }
+    } finally {
+      _toggleGateBusy = false;
     }
     if (snapshot.phase == EnginePhase.connected ||
         snapshot.phase == EnginePhase.error ||
@@ -854,7 +992,9 @@ class VpnController extends ChangeNotifier {
     // from secure storage + settings and handed to the native Xray core.
     // Aether's ladder, exit search and watchdog do not apply there.
     if (useXray) {
-      if (xrayActive) {
+      // busy: an attempt is in flight but the core is not up yet —
+      // this tap cancels it instead of rejoining its future.
+      if (xrayActive || busy) {
         await disconnectXray();
       } else {
         await connectXray();
@@ -898,9 +1038,9 @@ class VpnController extends ChangeNotifier {
       _awaitCoreRelocation(VpnSettings st, int gen) async {
     if (!_coreEnforcesExit) return null;
     final deadline = DateTime.now().add(exitCoreGrace);
-    while (DateTime.now().isBefore(deadline) && _wantUp) {
+    while (DateTime.now().isBefore(deadline) && !_stale(gen)) {
       await Future<void>.delayed(const Duration(seconds: 5));
-      if (!_wantUp) return null;
+      if (_stale(gen)) return null;
       final exit = await _probeExit(gen);
       final cc = exit?.country ?? '';
       if (matchesExitFilter(cc, st)) return exit;
@@ -968,14 +1108,17 @@ class VpnController extends ChangeNotifier {
 
   /// Brings the tunnel up and — while [ExitFilter] is on — keeps re-dialling
   /// until the exit IP belongs to a country the user accepts.
-  Future<void> connect() async {
-    if (busy) return;
-    // A new attempt starts a new generation (M6): the previous attempt's
-    // late writes are dropped from here on.
-    final gen = ++_generation;
+  Future<void> connect() => _claimConnect(_connect);
+
+  Future<void> _connect(int gen) async {
     if (Platform.isIOS) IosPolicy.normalize(settings);
-    // Never open a tunnel on a build that has been retired.
+    // Never open a tunnel on a build that has been retired. The
+    // latch/busy were claimed synchronously by _claimConnect, so a
+    // second tap during this gate cannot start a rival attempt.
     if (await _releaseGate()) return;
+    // Cancelled/disconnected while the gate ran: do not resurrect
+    // _wantUp behind the teardown's back.
+    if (gen != _generation) return;
     _wantUp = true;
     _userDisconnect = false;
     _clearExitPrompt();
@@ -983,7 +1126,6 @@ class VpnController extends ChangeNotifier {
       _exitSearchSince = null;
     }
     _fallback = null;
-    busy = true;
     _setGen(gen, snapshot.copyWith(
       phase: EnginePhase.preparing,
       message: s.preparing,
@@ -1027,7 +1169,7 @@ class VpnController extends ChangeNotifier {
       // first hands the escalation a different rung, which is what makes the
       // MASQUE carrier (and with it the gateway pool) alternate.
       var epoch = 0;
-      while (_wantUp) {
+      while (!_stale(gen)) {
         // A decision taken while this loop was dialling ("connect with the Iran
         // IP", a rule changed on the Config page) lands in _pendingDial and is
         // picked up here, so the very next pass honours it.
@@ -1052,7 +1194,7 @@ class VpnController extends ChangeNotifier {
         );
         epoch++;
         next = null;
-        if (outcome == AttemptOutcome.accepted || !_wantUp) return;
+        if (outcome == AttemptOutcome.accepted || _stale(gen)) return;
         if (!exitRuleEnforced) {
           // The rule was switched off mid-search (usually by choosing "connect
           // with the Iran IP"): keep going, but now every exit is acceptable.
@@ -1092,7 +1234,7 @@ class VpnController extends ChangeNotifier {
         if (!_userDisconnect) _armPromptTimer();
       }
     } finally {
-      busy = false;
+      // busy/latch release lives in _claimConnect.
       notifyListeners();
     }
   }
@@ -1113,7 +1255,7 @@ class VpnController extends ChangeNotifier {
         only != null ? <Protocol>[only] : CoreLaunch.smartLadder(settings);
     var lastError = 'connect failed';
     for (var i = 0; i < ladder.length; i++) {
-      if (!_wantUp) return AttemptOutcome.failed;
+      if (_stale(gen)) return AttemptOutcome.failed;
       final proto = ladder[i];
       // Smart Connect escalates here: the second rung takes the TCP carrier with
       // a fragmented ClientHello and ECH, and later passes alternate the carrier
@@ -1153,7 +1295,7 @@ class VpnController extends ChangeNotifier {
         continue;
       }
       var up = await _waitConnected(dialProto, gen);
-      if (up && Platform.isIOS && _wantUp) {
+      if (up && Platform.isIOS && !_stale(gen)) {
         try {
           // Native readiness proves SOCKS; also prove the actual device route.
           await SocksProbe.proveDevice();
@@ -1164,7 +1306,7 @@ class VpnController extends ChangeNotifier {
               message: friendlyCoreError('$e', s)));
         }
       }
-      if (!_wantUp) return AttemptOutcome.failed;
+      if (_stale(gen)) return AttemptOutcome.failed;
       if (up) {
         final exit = await _probeExit(gen);
         if (exit == null && CoreLaunch.isChainHop(settings)) {
@@ -1256,7 +1398,7 @@ class VpnController extends ChangeNotifier {
       _log('${dialProto.name}: $lastError');
       await engine.stop();
     }
-    if (!_wantUp) return AttemptOutcome.failed;
+    if (_stale(gen)) return AttemptOutcome.failed;
     if (_rejectedExits.isNotEmpty && exitRuleEnforced) {
       // Tunnels came up, just not where the user wants to land: keep the
       // search honest instead of reporting a dead network. (Once the filter
@@ -1330,7 +1472,7 @@ class VpnController extends ChangeNotifier {
       _probeExit(int gen) async {
     ({String ip, String country, String colo, int pingMs})? last;
     final deadline = DateTime.now().add(const Duration(seconds: 25));
-    while (DateTime.now().isBefore(deadline) && _wantUp) {
+    while (DateTime.now().isBefore(deadline) && !_stale(gen)) {
       try {
         final exit = await SocksProbe.exitInfo(port: devicePort);
         final cc = SocksProbe.countryCode(exit.country);
@@ -1452,7 +1594,14 @@ class VpnController extends ChangeNotifier {
   }
 
   Future<void> keepSearchingForExit() async {
-    final restart = !busy && !_wantUp;
+    // Restart when nothing is actually searching any more — after
+    // max-tries exhaustion _wantUp stays true for the watchdog, so
+    // the old !busy && !_wantUp test made this button dead (Phase 4).
+    final restart = exitSearchNeedsRestart(
+      busy: busy,
+      wantUp: _wantUp,
+      phase: snapshot.phase,
+    );
     _clearExitPrompt();
     _exitSearchSince = DateTime.now();
     _log('exit search: continuing');
@@ -1477,7 +1626,10 @@ class VpnController extends ChangeNotifier {
   /// puts the user's countries back, and so does a new search after the pause.
   Future<void> acceptBlockedExit() async {
     final fb = _fallback;
-    final wasSearching = busy || _wantUp;
+    // Only a genuinely in-flight search picks _pendingDial up.
+    // _wantUp alone stays true after max-tries exhaustion, when no
+    // loop is running — trusting it made this button dead too.
+    final wasSearching = busy;
     _clearExitPrompt();
     _exitTries = 0;
     _rejectedExits.clear();
@@ -1493,7 +1645,7 @@ class VpnController extends ChangeNotifier {
         : 'exit rule paused — redialling ${fb.endpoint.isEmpty ? 'the last gateway' : fb.endpoint}');
     if (wasSearching) return; // the in-flight loop picks _pendingDial up
     if (snapshot.phase == EnginePhase.connected) return; // already up
-    _pendingDial = null;
+    // _pendingDial stays set: connect() consumes it as the first dial.
     _wantUp = true;
     _userDisconnect = false;
     await connect(); // Aether-only by design: see resumeExitRule.
@@ -1504,15 +1656,37 @@ class VpnController extends ChangeNotifier {
   /// the core to report running, then prove the SOCKS data plane before
   /// calling it connected. The exit-country search does not apply here:
   /// Worker/WARP exits are Cloudflare's, not a scanned gateway.
-  Future<void> connectXray() async {
-    if (busy) return;
-    // A new attempt starts a new generation (M6).
-    final gen = ++_generation;
+  Future<void> connectXray() => _claimConnect(_connectXray);
+
+  /// Failure cleanup for the Xray path: stop the core AND the
+  /// Windows TUN/proxy capture in front of it. The generic catch
+  /// used to stop only the core, orphaning capture pointing at a
+  /// dead listener (Phase 4). keepBlock preserves the kill-switch
+  /// block exactly like the recovery teardown at connect start.
+  Future<void> _stopCaptureAfterXrayFailure(int gen) async {
+    // A superseded attempt must not clean up: the teardown that
+    // replaced it owns the full stop, and this keepBlock stop
+    // queueing after it would re-engage the block/proxy the user
+    // just disconnected from.
+    if (gen != _generation) return;
+    try {
+      await xray.stop();
+    } catch (e) {
+      _log('xray stop after failure: $e');
+    }
+    try {
+      await engine.stop(keepBlock: settings.killSwitch);
+    } catch (e) {
+      _log('capture stop after xray failure: $e');
+    }
+  }
+
+  Future<void> _connectXray(int gen) async {
     XrayEngine.requireSupported();
     if (await _releaseGate()) return;
+    if (gen != _generation) return; // cancelled during the gate
     _wantUp = true;
     _userDisconnect = false;
-    busy = true;
     _setGen(gen, snapshot.copyWith(
       phase: EnginePhase.preparing,
       message: s.preparing,
@@ -1551,6 +1725,9 @@ class VpnController extends ChangeNotifier {
           return;
         }
       }
+      // The native side's lastError can be stale from a previous
+      // attempt; only a *new* error fails the wait fast.
+      final initialError = '${(await xray.status())['error'] ?? ''}';
       await xray.start(
         config,
         vpnMode: settings.mode == ConnectionMode.vpn,
@@ -1558,21 +1735,36 @@ class VpnController extends ChangeNotifier {
       );
       // Wait for the native core to report running (generous budget: the
       // first WARP handshake on a filtered network is the slow part).
+      // A core that already died fails fast instead of burning the
+      // whole 120 s (Phase 4).
       final deadline = DateTime.now().add(const Duration(seconds: 120));
       var up = false;
-      while (DateTime.now().isBefore(deadline) && _wantUp) {
+      var coreFailed = false;
+      while (DateTime.now().isBefore(deadline) && !_stale(gen)) {
         await Future<void>.delayed(const Duration(milliseconds: 500));
         final st = await xray.status();
-        if (st['running'] == true) {
+        final decision =
+            XrayEngine.waitDecision(st, initialError: initialError);
+        if (decision == XrayWaitDecision.running) {
           up = true;
           break;
         }
+        if (decision == XrayWaitDecision.failed) {
+          coreFailed = true;
+          final why = '${st['error'] ?? ''}'.trim();
+          if (why.isNotEmpty) _log('xray core failed: $why');
+          break;
+        }
       }
-      if (!up || !_wantUp) {
-        await xray.stop();
+      if (!up || _stale(gen)) {
+        await _stopCaptureAfterXrayFailure(gen);
         _setGen(gen, snapshot.copyWith(
           phase: EnginePhase.error,
-          message: up ? s.disconnecting : s.xrayTimedOut,
+          message: up
+              ? s.disconnecting
+              : coreFailed
+                  ? s.xrayNoTraffic
+                  : s.xrayTimedOut,
         ));
         return;
       }
@@ -1598,8 +1790,7 @@ class VpnController extends ChangeNotifier {
         await engine.startCaptureOnly(settings);
         final st = await engine.status();
         if (st['phase'] != EnginePhase.connected.name) {
-          await xray.stop();
-          await engine.stop(keepBlock: settings.killSwitch);
+          await _stopCaptureAfterXrayFailure(gen);
           final why = '${st['message'] ?? ''}';
           _setGen(gen, snapshot.copyWith(
             phase: EnginePhase.error,
@@ -1625,33 +1816,34 @@ class VpnController extends ChangeNotifier {
       // Missing Worker / WARP account / bad config: an honest error, not a
       // spinner. The wizard is where it gets fixed.
       _log('xray: $e');
+      await _stopCaptureAfterXrayFailure(gen);
       _setGen(gen, snapshot.copyWith(
         phase: EnginePhase.error,
         message: e.message,
       ));
     } catch (e) {
       _log('xray: $e');
-      await xray.stop();
+      await _stopCaptureAfterXrayFailure(gen);
       _setGen(gen, snapshot.copyWith(
         phase: EnginePhase.error,
         message: '$e',
       ));
     } finally {
-      busy = false;
+      // busy/latch release lives in _claimConnect.
       notifyListeners();
     }
   }
 
   /// Tears an Xray tunnel down.
-  Future<void> disconnectXray() async {
-    ++_generation;
+  Future<void> disconnectXray() => _claimTeardown(_disconnectXray);
+
+  Future<void> _disconnectXray() async {
     _wantUp = false;
     _userDisconnect = true;
     _watchdogTimer?.cancel();
     _statsTimer?.cancel();
     _clock?.cancel();
     rate.reset();
-    busy = true;
     _set(snapshot.copyWith(
         phase: EnginePhase.disconnecting, message: s.disconnecting));
     try {
@@ -1660,13 +1852,13 @@ class VpnController extends ChangeNotifier {
       // engine's — tear it down too (user disconnect: full disengage).
       await engine.stop();
     } finally {
-      busy = false;
       _set(const EngineSnapshot());
     }
   }
 
-  Future<void> disconnect() async {
-    ++_generation;
+  Future<void> disconnect() => _claimTeardown(_disconnect);
+
+  Future<void> _disconnect() async {
     _wantUp = false;
     _userDisconnect = true;
     _watchdogTries = 0;
@@ -1678,7 +1870,6 @@ class VpnController extends ChangeNotifier {
     _fallback = null;
     _pendingDial = null;
     lanEndpoint = lanUser = lanPass = null;
-    busy = true;
     _statsTimer?.cancel();
     _clock?.cancel();
     rate.reset();
@@ -1689,7 +1880,6 @@ class VpnController extends ChangeNotifier {
       if (xray.isRunning) await xray.stop();
       await engine.stop();
     } finally {
-      busy = false;
       _set(const EngineSnapshot());
     }
   }
@@ -1739,7 +1929,7 @@ class VpnController extends ChangeNotifier {
     }
 
     while (DateTime.now().isBefore(deadline)) {
-      if (!_wantUp) return false;
+      if (_stale(gen)) return false;
       await Future<void>.delayed(const Duration(milliseconds: 500));
       // Native events already flow into _onEvent; polling keeps Windows and
       // missed broadcasts honest.
@@ -2004,6 +2194,12 @@ class VpnController extends ChangeNotifier {
       // the orb (M6): after a cancel/disconnect only a 'disconnected' event
       // is still meaningful; a late 'connected'/'error' is stale.
       if (_userDisconnect && phase != EnginePhase.disconnected) return;
+      // A queued 'disconnected' from the previous session must not
+      // land on a fresh attempt already running (Windows status
+      // events are delivered async; the attempt's own events follow).
+      if (phase == EnginePhase.disconnected && busy && snapshot.isActive) {
+        return;
+      }
       final connectedAt = int.tryParse('${event['connectedAt'] ?? 0}') ?? 0;
       // A raw core error is English and names the core's own options; the
       // Connect page shows it as the status line, so translate the known

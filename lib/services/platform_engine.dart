@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 
 import '../models/engine_state.dart';
 import '../models/settings.dart';
+import 'async_lock.dart';
 import 'core_args.dart';
 import 'remote_config.dart';
 import 'socks_probe.dart';
@@ -21,6 +22,12 @@ class PlatformEngine {
   static const _events = EventChannel('nimbus.vpn/events');
 
   Stream<Map<String, dynamic>> events() {
+    // Windows has no native event channel: the engine publishes its
+    // own status stream (Phase 4 — _emit used to be empty, so a dead
+    // core showed "connected" until the next poll). The controller
+    // already subscribes here at boot, so routing the stream is the
+    // whole wiring.
+    if (Platform.isWindows) return WindowsEngine.instance.statusEvents;
     return _events.receiveBroadcastStream().map((event) {
       if (event is Map) return Map<String, dynamic>.from(event);
       return jsonDecode('$event') as Map<String, dynamic>;
@@ -201,6 +208,25 @@ class WindowsEngine {
   Process? _core;
   Process? _tun;
   final _logs = StreamController<String>.broadcast();
+
+  /// Phase 4: start/startCaptureOnly/stop are serialized on one lock.
+  /// A disconnect racing a connect (double-tap, watchdog vs user)
+  /// used to interleave route removal, proxy restore and process
+  /// kills with the next session's setup. Internal composition
+  /// (start tearing the old session down first) calls the unlocked
+  /// bodies directly — the lock is not reentrant.
+  final _opLock = AsyncLock();
+
+  /// Bumped synchronously by every public [stop] call. A start
+  /// captures it at call time and aborts at its checkpoints when it
+  /// changes: serialization alone would make a disconnect queued
+  /// behind a 90 s start wait for capture to install, then tear it
+  /// down — the tunnel would come up after the user cancelled it.
+  int _stopGeneration = 0;
+
+  /// Status events for the controller (see [PlatformEngine.events]).
+  final _status = StreamController<Map<String, dynamic>>.broadcast();
+  String _lastEmitted = '';
   EnginePhase phase = EnginePhase.disconnected;
   String message = '';
   String endpoint = '';
@@ -294,6 +320,28 @@ class WindowsEngine {
 
   Stream<String> get logs => _logs.stream;
 
+  /// Engine status as controller-shaped events (`type: status` plus
+  /// [statusMap]). Emitted on every phase/message/endpoint/protocol
+  /// change — in particular the moment the core or TUN bridge dies,
+  /// instead of whenever the controller next polls.
+  Stream<Map<String, dynamic>> get statusEvents => _status.stream;
+
+  /// Whether a process exit should fail the live session: only the
+  /// *current* core/bridge may do that (a previous session's process
+  /// finishing its shutdown must not flip the fresh attempt to error
+  /// or engage the kill switch against it), never during our own
+  /// teardown, and only from a live phase. Pure, for unit tests.
+  static bool exitShouldFailSession({
+    required bool isCurrentProcess,
+    required bool stopping,
+    required EnginePhase phase,
+  }) =>
+      isCurrentProcess &&
+      !stopping &&
+      (phase == EnginePhase.connected ||
+          phase == EnginePhase.connecting ||
+          phase == EnginePhase.scanning);
+
   Map<String, dynamic> statusMap() => {
         'phase': phase.name,
         'message': message,
@@ -380,14 +428,23 @@ class WindowsEngine {
     return _runDir;
   }
 
-  Future<void> start(VpnSettings settings, {Protocol? protocol}) async {
+  Future<void> start(VpnSettings settings, {Protocol? protocol}) {
+    final stopGen = _stopGeneration;
+    return _opLock.run(
+        () => _startLocked(settings, protocol: protocol, stopGen: stopGen));
+  }
+
+  Future<void> _startLocked(VpnSettings settings,
+      {Protocol? protocol, required int stopGen}) async {
     _killSwitchEnabled = settings.killSwitch;
     _extraBypassIps = const [];
     // A restart during recovery keeps the kill-switch block (and the
     // system proxy) in place: tearing capture down first is exactly the
     // leak window the kill switch exists to close. A fresh connect with
     // nothing engaged is unaffected either way.
-    await stop(keepBlock: settings.killSwitch);
+    await _stopLocked(keepBlock: settings.killSwitch);
+    // A stop queued behind this start cancels it (see _stopGeneration).
+    if (stopGen != _stopGeneration) return;
     final proto = protocol ?? settings.protocol;
     final protoName = proto == Protocol.smart ? 'masque' : proto.name;
     this.protocol = protoName;
@@ -455,13 +512,27 @@ class WindowsEngine {
       workingDirectory: runtimeDir,
       environment: {...Platform.environment, ...env},
     );
-    _core!.stdout.transform(utf8.decoder).listen(_onLog);
-    _core!.stderr.transform(utf8.decoder).listen(_onLog);
-    _core!.exitCode.then((code) {
+    // Capture this session's process identity (Phase 4): the previous
+    // core's late exit/log lines must not fail or relabel the fresh
+    // attempt — the handler used to capture no identity at all, so a
+    // stale exit flipped the new session to error and engaged the
+    // kill switch against it. Same identical() pattern the TUN
+    // bridge and XrayEngine already used.
+    final core = _core!;
+    core.stdout.transform(utf8.decoder).listen((chunk) {
+      if (identical(_core, core)) _onLog(chunk);
+    });
+    core.stderr.transform(utf8.decoder).listen((chunk) {
+      if (identical(_core, core)) _onLog(chunk);
+    });
+    core.exitCode.then((code) {
+      if (!identical(_core, core)) return; // stale session's core
       _coreExited = true;
-      if (phase == EnginePhase.connected ||
-          phase == EnginePhase.connecting ||
-          phase == EnginePhase.scanning) {
+      if (exitShouldFailSession(
+        isCurrentProcess: true,
+        stopping: _stopping,
+        phase: phase,
+      )) {
         phase = EnginePhase.error;
         message = lastError.isEmpty ? 'Tunnel core exited ($code)' : lastError;
         _emit();
@@ -476,7 +547,8 @@ class WindowsEngine {
     // two); the plain 90 s SOCKS wait would cut it off mid-bootstrap.
     final slowHop = CoreLaunch.isSlowHop(settings);
     final ready = await _waitSocks(
-        slowHop ? const Duration(seconds: 240) : const Duration(seconds: 90));
+        slowHop ? const Duration(seconds: 240) : const Duration(seconds: 90),
+        stopGen: stopGen);
     if (!ready) {
       lastError = lastError.isEmpty
           ? 'SOCKS5 listener did not start (gateway scan found nothing)'
@@ -484,7 +556,7 @@ class WindowsEngine {
       phase = EnginePhase.error;
       message = lastError;
       _emit();
-      await stop(keepBlock: _killSwitchEnabled);
+      await _stopLocked(keepBlock: _killSwitchEnabled);
       return;
     }
 
@@ -519,10 +591,16 @@ class WindowsEngine {
       phase = EnginePhase.error;
       message = chainHop ? lastError : '$e';
       _emit();
-      await stop(keepBlock: _killSwitchEnabled);
+      await _stopLocked(keepBlock: _killSwitchEnabled);
       return;
     }
 
+    // Cancelled while proving: do not install capture the queued
+    // stop would only have to remove again.
+    if (stopGen != _stopGeneration) {
+      await _stopLocked(keepBlock: _killSwitchEnabled);
+      return;
+    }
     await _capture(settings, exeDir);
   }
 
@@ -531,7 +609,13 @@ class WindowsEngine {
   /// proves its SOCKS, then this puts the WinTUN/proxy capture in front
   /// of it). Xray serves device traffic on its own SOCKS port, so the
   /// device port is the SOCKS port here (no hop listener exists).
-  Future<void> startCaptureOnly(VpnSettings settings) async {
+  Future<void> startCaptureOnly(VpnSettings settings) {
+    final stopGen = _stopGeneration;
+    return _opLock.run(() => _startCaptureOnlyLocked(settings, stopGen));
+  }
+
+  Future<void> _startCaptureOnlyLocked(
+      VpnSettings settings, int stopGen) async {
     _killSwitchEnabled = settings.killSwitch;
     _socksPort = settings.socksPort;
     _devicePort = settings.socksPort;
@@ -552,6 +636,7 @@ class WindowsEngine {
       _logLine('Xray serverless on Windows uses proxy capture — a TUN '
           'would loop its direct dials back into itself');
     }
+    if (stopGen != _stopGeneration) return; // cancelled; stop is queued
     await _capture(settings, exeDir, forceProxy: forceProxy);
   }
 
@@ -1092,7 +1177,7 @@ class WindowsEngine {
       phase = EnginePhase.error;
       this.message = lastError;
       _emit();
-      await stop(keepBlock: _killSwitchEnabled);
+      await _stopLocked(keepBlock: _killSwitchEnabled);
       return;
     }
     // The verified proxy captures WinINET traffic again — recovery over.
@@ -1107,7 +1192,22 @@ class WindowsEngine {
   /// listener) stay in place so traffic cannot leak direct while the
   /// watchdog re-dials — the next proven capture disengages them. A
   /// user disconnect always passes false.
-  Future<void> stop({bool keepBlock = false}) async {
+  Future<void> stop({bool keepBlock = false}) {
+    _stopGeneration++;
+    return _opLock.run(() => _stopLocked(keepBlock: keepBlock));
+  }
+
+  Future<void> _stopLocked({bool keepBlock = false}) async {
+    try {
+      await _stopBody(keepBlock: keepBlock);
+    } finally {
+      // A teardown that throws must not leave _stopping latched: it
+      // suppresses the kill switch and every later exit handler.
+      _stopping = false;
+    }
+  }
+
+  Future<void> _stopBody({bool keepBlock = false}) async {
     _stopping = true;
     if (phase == EnginePhase.connected ||
         phase == EnginePhase.connecting ||
@@ -1388,10 +1488,11 @@ class WindowsEngine {
   /// Waits for the SOCKS5 listener to answer a real method-selection
   /// greeting, failing fast when the core exits (bad flags, unwritable
   /// identity path, no route) instead of hanging the whole budget.
-  Future<bool> _waitSocks(Duration budget) async {
+  Future<bool> _waitSocks(Duration budget, {int? stopGen}) async {
     final deadline = DateTime.now().add(budget);
     while (DateTime.now().isBefore(deadline)) {
       if (_core == null || _coreExited) return false;
+      if (stopGen != null && stopGen != _stopGeneration) return false;
       final ok = await SocksProbe.handshake(
           port: _socksPort, timeout: const Duration(seconds: 2));
       if (ok) return true;
@@ -1672,8 +1773,12 @@ class WindowsEngine {
       // A bridge that dies under a live session takes the adapter (and
       // its routes) with it — the machine is direct again. Fail the
       // session loudly and engage the kill switch; the watchdog's
-      // reconnect rebuilds capture.
-      if (phase == EnginePhase.connected && !_stopping) {
+      // reconnect rebuilds capture. Only *this* session's bridge may
+      // do that (Phase 4): a previous attempt's bridge finishing its
+      // shutdown during a fresh connected session is not a drop.
+      if (identical(_tun, proc) &&
+          phase == EnginePhase.connected &&
+          !_stopping) {
         phase = EnginePhase.error;
         message = 'TUN bridge exited ($code)';
         _emit();
@@ -2237,7 +2342,17 @@ class WindowsEngine {
   void _logLine(String line) => _logs.add(line);
 
   void _emit() {
-    // Status is polled from WindowsEngine.instance.statusMap via controller.
+    // Phase 4: this used to be empty ("status is polled"), so a core
+    // death left the UI showing "connected" until the controller's
+    // next poll — up to the stats/watchdog cadence. Publish the
+    // status the moment it changes; the controller subscribes via
+    // PlatformEngine.events() at boot. Deduped on the visible fields
+    // because _onLog emits per log line.
+    if (!_status.hasListener) return;
+    final signature = '${phase.name}|$message|$endpoint|$protocol';
+    if (signature == _lastEmitted) return;
+    _lastEmitted = signature;
+    _status.add({'type': 'status', ...statusMap()});
   }
 }
 

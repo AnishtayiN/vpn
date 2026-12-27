@@ -53,6 +53,14 @@ class UpdateService {
       final json = jsonDecode(res.body) as Map<String, dynamic>;
       final tag = (json['tag_name'] ?? '').toString();
       final latest = tag.startsWith('v') ? tag.substring(1) : tag;
+      // Phase 4: a prerelease/draft must never retire every client.
+      // releases/latest already excludes them, but the force-update
+      // gate is exactly the wrong place to trust that alone — a
+      // `-rc1` tag published as a full release, or an endpoint
+      // change, would otherwise brick the installed base.
+      final prerelease = json['prerelease'] == true ||
+          json['draft'] == true ||
+          isPrereleaseVersion(latest);
       final notes = (json['body'] ?? '').toString();
       // We read html_url from GitHub but we deliberately expose Telegram URL to the user.
       // The GitHub page is only for internal version detection.
@@ -139,7 +147,7 @@ class UpdateService {
         manifest: manifest,
         // IMPORTANT: show Telegram channel to user, not GitHub link
         htmlUrl: telegramUrl,
-        available: _isNewer(latest, current),
+        available: !prerelease && _isNewer(latest, current),
       );
     } catch (_) {
       return UpdateInfo(
@@ -282,8 +290,30 @@ class UpdateService {
 
   static bool isNewer(String latest, String current) => _isNewer(latest, current);
 
+  /// True when [version] carries a semver prerelease suffix
+  /// (`2.0.0-rc1`, `1.9.0-beta.2`). Build metadata (`+build`) is not
+  /// a prerelease. Pure, for unit tests.
+  static bool isPrereleaseVersion(String version) {
+    final v = version.trim();
+    final core = v.startsWith('v') ? v.substring(1) : v;
+    final dash = core.indexOf('-');
+    if (dash <= 0) return false;
+    // Only a dash after the numeric core counts; the suffix must
+    // start with an alphanumeric (semver identifier).
+    return RegExp(r'^\d+(\.\d+)*-[0-9A-Za-z]').hasMatch(core);
+  }
+
   static bool _isNewer(String latest, String current) {
+    // A prerelease target never force-updates anyone (Phase 4),
+    // even when its core version is higher: `2.0.0-rc1` must not
+    // retire clients on 1.9.0. The reverse counts: the full
+    // `1.9.0` release IS newer than a running `1.9.0-rc1`.
+    if (isPrereleaseVersion(latest)) return false;
     List<int> parts(String v) => v
+        .split('-')
+        .first
+        .split('+')
+        .first
         .split(RegExp(r'[^0-9]+'))
         .where((e) => e.isNotEmpty)
         .map(int.parse)
@@ -295,7 +325,8 @@ class UpdateService {
       final y = i < b.length ? b[i] : 0;
       if (x != y) return x > y;
     }
-    return false;
+    // Same core: a full release supersedes a running prerelease.
+    return isPrereleaseVersion(current);
   }
 }
 

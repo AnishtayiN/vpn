@@ -6,7 +6,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
-    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <!-- No WAKE_LOCK: nothing acquires one. The foreground VPN service
+         keeps the process alive; the health monitor tolerates CPU sleep
+         between probes instead of holding the device awake. -->
     <!-- Split tunneling: the picker has to list every app the device can run,
          preinstalled ones included, so a user can keep a browser out of the
          tunnel. Package visibility is limited to what this query returns. -->

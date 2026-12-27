@@ -16,6 +16,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var message = ""
     private var deadline = Date()
     private var generation = 0
+    private var pathObservation: NSKeyValueObservation?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var sessionCap = 128
+    private var connectedTicks = 0
+    private var consecutiveProbeFailures = 0
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         control.async {
@@ -26,6 +31,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.stopping = false
             self.generation += 1
             let generation = self.generation
+            self.sessionCap = 128
+            self.connectedTicks = 0
+            self.consecutiveProbeFailures = 0
+            self.reasserting = false
+            // A default-path change while connected (Wi-Fi <-> cellular,
+            // captive portal, ...) can silently strand the tunnel: flag
+            // reasserting and re-prove it. Cancelled in beginStop().
+            self.pathObservation = self.observe(\.defaultPath, options: [.new]) { [weak self] _, _ in
+                guard let self = self else { return }
+                self.control.async { self.handlePathChange(generation: generation) }
+            }
+            // Shed load under memory pressure instead of being jetsammed:
+            // lower the session cap and drop any in-flight probe, but
+            // never auto-disconnect. Cancelled in beginStop().
+            let memory = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical],
+                                                                   queue: self.control)
+            memory.setEventHandler { [weak self] in self?.handleMemoryPressure() }
+            self.memoryPressureSource = memory
+            memory.resume()
             do {
                 guard let proto = self.protocolConfiguration as? NETunnelProviderProtocol,
                       let values = proto.providerConfiguration else {
@@ -47,7 +71,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard rc == 0 else { throw TunnelFailure.message(self.coreError()) }
                 self.phase = "connecting"
                 self.message = "Scanning and proving the tunnel…"
-                self.deadline = Date().addingTimeInterval(195)
+                self.deadline = Date().addingTimeInterval(60)
                 let timer = DispatchSource.makeTimerSource(queue: self.control)
                 timer.schedule(deadline: .now(), repeating: 1)
                 timer.setEventHandler { [weak self] in self?.tick(generation: generation) }
@@ -67,17 +91,77 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard !stopping, self.generation == generation else { return }
         let error = coreError()
         if !error.isEmpty { fail(TunnelFailure.message(error)); return }
+        // Deadline above the probe-nil guard: an in-flight probe must not
+        // mask expiry. Connecting only — a connected tunnel has no deadline.
+        if phase == "connecting", Date() > deadline {
+            fail(TunnelFailure.message("Tunnel readiness timed out")); return
+        }
+        if phase == "connected" {
+            connectedTicks += 1
+            if connectedTicks % 30 == 0 { runConnectedProbe(generation: generation) }
+            return
+        }
         guard phase == "connecting", probe == nil, let config = config else { return }
-        if Date() > deadline { fail(TunnelFailure.message("Tunnel readiness timed out")); return }
         let probe = TunnelProbe(port: config.port, queue: control)
         self.probe = probe
         probe.run { [weak self] success in
-            guard let self = self else { return }
+            guard let self = self, self.probe === probe else { return }
             self.probe = nil
             guard !self.stopping, self.generation == generation, success else { return }
             self.phase = "preparing"
             self.installNetwork(config, generation: generation)
         }
+    }
+
+    private func handlePathChange(generation: Int) {
+        guard !stopping, self.generation == generation, phase == "connected" else { return }
+        reasserting = true
+        message = "Network path changed; re-checking tunnel…"
+        // A probe started before the change proves nothing about the new path.
+        cancelInFlightProbe()
+        runConnectedProbe(generation: generation)
+    }
+
+    private func runConnectedProbe(generation: Int) {
+        guard !stopping, self.generation == generation, phase == "connected",
+              probe == nil, let config = config else { return }
+        let probe = TunnelProbe(port: config.port, queue: control)
+        self.probe = probe
+        probe.run { [weak self] success in
+            guard let self = self, self.probe === probe else { return }
+            self.probe = nil
+            guard !self.stopping, self.generation == generation, self.phase == "connected" else { return }
+            if success {
+                self.consecutiveProbeFailures = 0
+                self.reasserting = false
+                self.message = "iOS packet tunnel active"
+            } else {
+                self.consecutiveProbeFailures += 1
+                if self.consecutiveProbeFailures >= 2 {
+                    self.fail(TunnelFailure.message("Tunnel health check failed"))
+                } else {
+                    self.message = "Tunnel health check failed; retrying…"
+                }
+            }
+        }
+    }
+
+    private func cancelInFlightProbe() {
+        // Clear identity first: TunnelProbe.cancel() reports failure
+        // synchronously, and a deliberate cancel is not a health failure.
+        let inFlight = probe
+        probe = nil
+        inFlight?.cancel()
+    }
+
+    private func handleMemoryPressure() {
+        guard !stopping else { return }
+        // Shed load, never auto-disconnect. sessionCap feeds the HEV
+        // max-session-count built in installNetwork(); an in-flight
+        // probe is expendable.
+        sessionCap = 32
+        cancelInFlightProbe()
+        message = "Memory pressure: session limit lowered to 32"
     }
 
     private func installNetwork(_ config: TunnelConfiguration, generation: Int) {
@@ -89,7 +173,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             ipv4.excludedRoutes = [
                 NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
                 NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
-                NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0")
+                NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
+                // CGNAT (100.64.0.0/10), link-local (169.254.0.0/16) and
+                // benchmarking (198.18.0.0/15) space also stay on the LAN.
+                NEIPv4Route(destinationAddress: "100.64.0.0", subnetMask: "255.192.0.0"),
+                NEIPv4Route(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0"),
+                NEIPv4Route(destinationAddress: "198.18.0.0", subnetMask: "255.254.0.0")
             ]
         }
         settings.ipv4Settings = ipv4
@@ -121,7 +210,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     misc:
                       task-stack-size: 36864
                       tcp-buffer-size: 16384
-                      max-session-count: 128
+                      max-session-count: \(self.sessionCap)
                       log-level: warn
                     """
                     self.bridgeRunning = true
@@ -138,6 +227,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         }
                     }
                     self.phase = "connected"
+                    self.connectedTicks = 0
+                    self.consecutiveProbeFailures = 0
+                    self.reasserting = false
                     self.message = "iOS packet tunnel active"
                     let reply = self.startReply
                     self.startReply = nil
@@ -169,8 +261,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         generation += 1
         monitor?.cancel()
         monitor = nil
-        probe?.cancel()
-        probe = nil
+        pathObservation?.invalidate()
+        pathObservation = nil
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+        reasserting = false
+        cancelInFlightProbe()
         let reply = startReply
         startReply = nil
         reply?(TunnelFailure.message("Connection cancelled"))

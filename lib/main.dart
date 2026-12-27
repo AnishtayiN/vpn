@@ -45,7 +45,12 @@ class _VoidrauAppState extends State<VoidrauApp> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     controller.addListener(_watchLock);
-    controller.boot();
+    // Boot must never take the app down with it (Phase 4: corrupt
+    // settings used to throw here uncaught). The shell renders on
+    // defaults; the failure lands in the log instead.
+    unawaited(controller.boot().catchError((Object e, StackTrace st) {
+      debugPrint('boot failed: $e\n$st');
+    }));
   }
 
   Future<void> _refreshLicense() async {

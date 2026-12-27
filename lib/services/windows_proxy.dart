@@ -247,7 +247,11 @@ class WindowsSystemProxy {
   /// file (next to the kill-switch snapshot) instead.
   Future<void> rememberOriginal() async {
     if (_original != null) return;
-    _original = await read();
+    // A disk snapshot from an earlier session whose restore failed
+    // (or a hard-killed run) is still the user's original state:
+    // adopting the current registry — which may be our own dead
+    // listener — would overwrite it and lose the way back.
+    _original = await _readDiskSnapshot() ?? await read();
     await _writeDiskSnapshot(_original!);
     _log(_original!.enabled
         ? 'system proxy snapshot: ${_original!.server}'
@@ -300,8 +304,18 @@ class WindowsSystemProxy {
     final s = _original ?? await _readDiskSnapshot();
     _original = null;
     if (s != null) {
-      await apply(s);
-      await _deleteDiskSnapshot();
+      // Phase 4: the snapshot is the only record of the user's own
+      // proxy settings. Delete it only when the write-back actually
+      // landed — a failed apply used to discard it anyway, leaving
+      // the machine on our dead listener with no way back. On
+      // failure the disk snapshot stays, so the next restore/boot
+      // retries; rememberOriginal() adopts it instead of
+      // overwriting it with the current (possibly ours) state.
+      if (await apply(s)) {
+        await _deleteDiskSnapshot();
+      } else {
+        _log('system proxy restore failed — snapshot kept for retry');
+      }
       return;
     }
     final ports = <int>{

@@ -94,6 +94,102 @@ class ContractTests(unittest.TestCase):
         # The published files must be the ones the build job uploaded.
         self.assertIn('name: ${{ needs.build.outputs.artifact }}', workflow)
 
+    @staticmethod
+    def _segment(text, start, end):
+        begin = text.index(start)
+        return text[begin:text.index(end, begin)]
+
+    def _provider(self):
+        return (ROOT / 'overlays/ios/PacketTunnel/PacketTunnelProvider.swift').read_text()
+
+    def test_connect_deadline_60s_checked_before_probe_guard(self):
+        swift = self._provider()
+        self.assertIn('addingTimeInterval(60)', swift)
+        self.assertNotIn('addingTimeInterval(195)', swift)
+        tick = self._segment(swift, 'private func tick', 'private func handlePathChange')
+        # An in-flight probe must not mask deadline expiry...
+        self.assertLess(tick.index('Date() > deadline'), tick.index('probe == nil'))
+        # ...but the deadline only applies while connecting.
+        self.assertIn('phase == "connecting", Date() > deadline', tick)
+
+    def test_lan_bypass_excludes_cgnat_link_local_and_benchmarking(self):
+        swift = self._provider()
+        for dest, mask in (
+            ('10.0.0.0', '255.0.0.0'),
+            ('172.16.0.0', '255.240.0.0'),
+            ('192.168.0.0', '255.255.0.0'),
+            ('100.64.0.0', '255.192.0.0'),
+            ('169.254.0.0', '255.255.0.0'),
+            ('198.18.0.0', '255.254.0.0'),
+        ):
+            self.assertIn(
+                f'NEIPv4Route(destinationAddress: "{dest}", subnetMask: "{mask}")', swift)
+        self.assertEqual(swift.count('NEIPv4Route(destinationAddress:'), 6)
+
+    def test_path_change_reasserts_and_periodic_probe_fails_after_two(self):
+        swift = self._provider()
+        start = self._segment(swift, 'override func startTunnel', 'private func coreError')
+        self.assertIn(r'observe(\.defaultPath', start)
+        path = self._segment(swift, 'private func handlePathChange',
+                             'private func runConnectedProbe')
+        self.assertIn('phase == "connected"', path)
+        self.assertIn('reasserting = true', path)
+        self.assertIn('runConnectedProbe(generation: generation)', path)
+        probe = self._segment(swift, 'private func runConnectedProbe',
+                              'private func cancelInFlightProbe')
+        self.assertIn('TunnelProbe(port: config.port, queue: control)', probe)
+        self.assertIn('reasserting = false', probe)
+        self.assertIn('consecutiveProbeFailures >= 2', probe)
+        self.assertIn('self.fail(', probe)
+        tick = self._segment(swift, 'private func tick', 'private func handlePathChange')
+        self.assertIn('connectedTicks % 30 == 0', tick)
+        self.assertIn('runConnectedProbe(generation: generation)', tick)
+        stop = self._segment(swift, 'private func beginStop', 'private func finishStop')
+        self.assertIn('pathObservation?.invalidate()', stop)
+
+    def test_memory_pressure_lowers_session_cap_without_disconnecting(self):
+        swift = self._provider()
+        start = self._segment(swift, 'override func startTunnel', 'private func coreError')
+        self.assertIn('makeMemoryPressureSource(eventMask: [.warning, .critical]', start)
+        self.assertIn('memory.resume()', start)
+        handler = self._segment(swift, 'private func handleMemoryPressure',
+                                'private func installNetwork')
+        self.assertIn('sessionCap = 32', handler)
+        self.assertIn('cancelInFlightProbe()', handler)
+        self.assertIn('Memory pressure', handler)
+        for disconnect in ('fail(', 'beginStop(', 'cancelTunnelWithError'):
+            self.assertNotIn(disconnect, handler)
+        self.assertIn('private var sessionCap = 128', swift)
+        self.assertIn(r'max-session-count: \(self.sessionCap)', swift)
+        stop = self._segment(swift, 'private func beginStop', 'private func finishStop')
+        self.assertIn('memoryPressureSource?.cancel()', stop)
+
+    def test_rust_env_validated_first_and_removed_after_full_join(self):
+        rust = (ROOT / 'native/ios-core/src/lib.rs').read_text()
+        # Every entry validated before any environment mutation.
+        self.assertLess(rust.index('for (key, value) in &env'),
+                        rust.index('std::env::set_var'))
+        self.assertLess(rust.index('for (key, value) in &env'),
+                        rust.index('std::env::remove_var'))
+        # Pinned keys are set and tracked like the rest.
+        for pinned in ('("AETHER_PERF_PROFILE", "low")',
+                       '("AETHER_NETSTACK_TCP_RX", "16384")',
+                       '("AETHER_NETSTACK_TCP_TX", "16384")'):
+            self.assertIn(pinned, rust)
+        self.assertIn('keys.push(key.to_string())', rust)
+        # Runtime fully joined, not timed out.
+        self.assertNotIn('shutdown_timeout', rust)
+        self.assertIn('drop(rt);', rust)
+        stop = self._segment(rust, 'pub extern "C" fn voidrau_core_stop',
+                             'pub extern "C" fn voidrau_core_error')
+        self.assertLess(stop.index('s.worker.join()'), stop.index('std::env::remove_var'))
+        self.assertIn('keys.drain(..)', stop)
+
+    def test_probe_accepts_http_204_alongside_200(self):
+        probe = (ROOT / 'overlays/ios/PacketTunnel/TunnelProbe.swift').read_text()
+        for status in ('HTTP/1.1 200', 'HTTP/1.0 200', 'HTTP/1.1 204', 'HTTP/1.0 204'):
+            self.assertIn(f'hasPrefix("{status}")', probe)
+
 
 if __name__ == '__main__':
     unittest.main()

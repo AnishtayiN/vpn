@@ -1,6 +1,8 @@
 package pm.dnschanger.nimbus
 
+import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
@@ -11,6 +13,8 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import io.flutter.embedding.engine.FlutterEngine
@@ -18,22 +22,43 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 
 object NimbusPlugin {
     private const val METHODS = "nimbus.vpn/engine"
     private const val EVENTS = "nimbus.vpn/events"
     private val sinks = CopyOnWriteArrayList<EventChannel.EventSink>()
     private var activity: Activity? = null
+
+    /** Application context for every non-UI operation (starting/stopping
+     *  services, package queries, prefs): holding the Activity for those
+     *  leaked it across rotation/recreation. The Activity itself is only
+     *  kept for the genuinely-UI calls (VPN consent, settings screens,
+     *  the notification-permission request) and cleared in [detach]. */
+    private var appContext: Context? = null
+    private var methodChannel: MethodChannel? = null
+    private var eventChannel: EventChannel? = null
     private var vpnResult: MethodChannel.Result? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** listApps and friends: PackageManager scans must not run on the
+     *  platform (main) thread — hundreds of apps is an ANR. */
+    private val background = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "nimbus-plugin").apply { isDaemon = true }
+    }
 
     fun attach(activity: Activity, engine: FlutterEngine) {
         this.activity = activity
-        MethodChannel(engine.dartExecutor.binaryMessenger, METHODS).setMethodCallHandler { call, result ->
+        val ctx = activity.applicationContext
+        appContext = ctx
+        methodChannel = MethodChannel(engine.dartExecutor.binaryMessenger, METHODS)
+        methodChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
                 "prepareVpn" -> prepare(activity, result)
                 "start" -> {
+                    ensureNotificationPermission(activity)
                     val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any>()
-                    val intent = Intent(activity, NimbusVpnService::class.java)
+                    val intent = Intent(ctx, NimbusVpnService::class.java)
                         .setAction(NimbusVpnService.ACTION_START)
                     intent.putStringArrayListExtra(
                         NimbusVpnService.EXTRA_ENV,
@@ -71,30 +96,45 @@ object NimbusPlugin {
                     intent.putExtra(NimbusVpnService.EXTRA_LAN_SHARE, args["lanShare"] == true)
                     intent.putExtra("autoConnect", args["autoConnect"] == true)
                     if (Build.VERSION.SDK_INT >= 26) {
-                        activity.startForegroundService(intent)
+                        ctx.startForegroundService(intent)
                     } else {
-                        activity.startService(intent)
+                        ctx.startService(intent)
                     }
                     result.success(null)
                 }
                 "stop" -> {
-                    activity.startService(
-                        Intent(activity, NimbusVpnService::class.java)
+                    ctx.startService(
+                        Intent(ctx, NimbusVpnService::class.java)
                             .setAction(NimbusVpnService.ACTION_STOP)
                     )
                     result.success(null)
                 }
                 "status" -> result.success(NimbusVpnService.statusMap())
-                "listApps" -> result.success(listApps(activity))
+                "listApps" -> {
+                    // Background scan, main-thread completion.
+                    background.execute {
+                        val apps = try {
+                            listApps(ctx)
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                        mainHandler.post {
+                            try {
+                                result.success(apps)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
                 "recover" -> result.success(null)
-                "isWifi" -> result.success(isWifi(activity))
+                "isWifi" -> result.success(isWifi(ctx))
                 "verifyApk" -> {
                     val path = (call.arguments as? Map<*, *>)?.get("path")?.toString()
-                    result.success(path != null && verifyApkSigner(activity, path))
+                    result.success(path != null && verifyApkSigner(ctx, path))
                 }
                 "savePrefs" -> {
                     val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any>()
-                    activity.getSharedPreferences(NimbusVpnService.PREFS, android.content.Context.MODE_PRIVATE)
+                    ctx.getSharedPreferences(NimbusVpnService.PREFS, Context.MODE_PRIVATE)
                         .edit()
                         .putBoolean("autoConnect", args["autoConnect"] == true)
                         .putBoolean(NimbusVpnService.EXTRA_LAN_SHARE, args["lanShare"] == true)
@@ -108,12 +148,12 @@ object NimbusPlugin {
                     val path = (call.arguments as? Map<*, *>)?.get("path")?.toString()
                     if (path.isNullOrBlank()) {
                         result.error("path", "missing apk path", null)
-                    } else if (!verifyApkSigner(activity, path)) {
+                    } else if (!verifyApkSigner(ctx, path)) {
                         // Phase 3.7: never hand an APK to the installer
                         // unless its signer is ours — verified here, at
                         // the last step, not only earlier in the flow.
                         result.error("signer", "APK signer does not match this app", null)
-                    } else if (!installApk(activity, path)) {
+                    } else if (!installApk(ctx, path)) {
                         result.error("path", "APK path is outside the updates directory", null)
                     } else {
                         result.success(true)
@@ -141,20 +181,22 @@ object NimbusPlugin {
                 // channel — never through the Aether "start" path above, so
                 // the two engines can never run at the same time by accident.
                 "startXray" -> {
+                    ensureNotificationPermission(activity)
                     val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any>()
                     val config = "${args["config"] ?: ""}"
                     val mode = "${args["mode"] ?: "vpn"}"
-                    XrayCoreManager.start(activity, config, mode, args["killSwitch"] != false, result)
+                    XrayCoreManager.start(ctx, config, mode, args["killSwitch"] != false, result)
                 }
                 "stopXray" -> {
-                    XrayCoreManager.stop(activity)
+                    XrayCoreManager.stop(ctx)
                     result.success(null)
                 }
                 "xrayStatus" -> result.success(XrayCoreManager.status())
                 else -> result.notImplemented()
             }
         }
-        EventChannel(engine.dartExecutor.binaryMessenger, EVENTS).setStreamHandler(
+        eventChannel = EventChannel(engine.dartExecutor.binaryMessenger, EVENTS)
+        eventChannel?.setStreamHandler(
             object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
                     sinks.add(events)
@@ -167,6 +209,57 @@ object NimbusPlugin {
         )
     }
 
+    /**
+     * The engine/activity pair is going away: drop every reference that
+     * would leak the Activity or deliver events into a dead sink. A
+     * pending VPN-consent result is completed (as refused) rather than
+     * left hanging. Called from MainActivity.cleanUpFlutterEngine.
+     */
+    fun detach(activity: Activity) {
+        if (this.activity !== activity) return
+        this.activity = null
+        appContext = null
+        methodChannel?.setMethodCallHandler(null)
+        methodChannel = null
+        eventChannel?.setStreamHandler(null)
+        eventChannel = null
+        sinks.clear()
+        try {
+            vpnResult?.success(false)
+        } catch (_: Exception) {
+        }
+        vpnResult = null
+    }
+
+    /**
+     * API 33+ hides the foreground-service notification (with its
+     * Disconnect action) until POST_NOTIFICATIONS is granted. Ask once,
+     * before the first connect; if the user declines, the tunnel still
+     * runs and disconnect stays available in-app — never block connect
+     * on a notification permission.
+     */
+    private fun ensureNotificationPermission(activity: Activity) {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val prefs = activity.getSharedPreferences(
+            NimbusVpnService.PREFS,
+            Context.MODE_PRIVATE,
+        )
+        if (prefs.getBoolean("notifPermRequested", false)) return
+        prefs.edit().putBoolean("notifPermRequested", true).apply()
+        try {
+            activity.requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                25,
+            )
+        } catch (_: Exception) {
+        }
+    }
+
     fun onActivityResult(requestCode: Int, resultCode: Int) {
         if (requestCode != 24) return
         vpnResult?.success(resultCode == Activity.RESULT_OK)
@@ -174,40 +267,54 @@ object NimbusPlugin {
     }
 
     fun emit(payload: Map<String, Any?>) {
-        val act = activity ?: return
-        act.runOnUiThread {
-            sinks.forEach { it.success(payload) }
+        // Main-thread delivery without holding an Activity; dead sinks
+        // are dropped instead of throwing into the service.
+        mainHandler.post {
+            sinks.forEach { sink ->
+                try {
+                    sink.success(payload)
+                } catch (_: Exception) {
+                    sinks.remove(sink)
+                }
+            }
         }
     }
 
     private fun prepare(activity: Activity, result: MethodChannel.Result) {
+        ensureNotificationPermission(activity)
         val intent = VpnService.prepare(activity)
         if (intent == null) {
             result.success(true)
             return
         }
+        // A second prepare while one is pending must not orphan the
+        // first caller's result.
+        try {
+            vpnResult?.success(false)
+        } catch (_: Exception) {
+        }
         vpnResult = result
         activity.startActivityForResult(intent, 24)
     }
 
-    private fun installApk(activity: Activity, path: String): Boolean {
+    private fun installApk(context: Context, path: String): Boolean {
         val file = File(path)
         // Phase 3.7: only files under our updates/ cache dirs may be
         // shared through the FileProvider (mirrors file_paths.xml).
         val canonical = file.canonicalPath
         val roots = listOfNotNull(
-            File(activity.cacheDir, "updates"),
-            activity.externalCacheDir?.let { File(it, "updates") },
+            File(context.cacheDir, "updates"),
+            context.externalCacheDir?.let { File(it, "updates") },
         ).map { it.canonicalPath + File.separator }
         if (roots.none { canonical.startsWith(it) }) return false
         val uri = if (Build.VERSION.SDK_INT >= 24) {
-            FileProvider.getUriForFile(activity, "${activity.packageName}.files", file)
+            FileProvider.getUriForFile(context, "${context.packageName}.files", file)
         } else {
             Uri.fromFile(file)
         }
         val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        activity.startActivity(intent)
+        context.startActivity(intent)
         return true
     }
 
@@ -219,8 +326,8 @@ object NimbusPlugin {
      * marked, so the picker can filter them while still showing the ones the
      * user has already selected.
      */
-    private fun listApps(activity: Activity): List<Map<String, String>> {
-        val pm = activity.packageManager
+    private fun listApps(context: Context): List<Map<String, String>> {
+        val pm = context.packageManager
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val appInfos = pm.queryIntentActivities(launcher, 0)
             .mapNotNull { it.activityInfo?.applicationInfo }
@@ -239,24 +346,24 @@ object NimbusPlugin {
             .sortedBy { it["label"] }
     }
 
-    private fun isWifi(activity: Activity): Boolean {
-        val cm = activity.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    private fun isWifi(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return false
         val capabilities = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
         return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
     }
 
-    private fun ownSignature(activity: Activity): Signature? {
+    private fun ownSignature(context: Context): Signature? {
         val info: PackageInfo = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                activity.packageManager.getPackageInfo(
-                    activity.packageName,
+                context.packageManager.getPackageInfo(
+                    context.packageName,
                     PackageManager.GET_SIGNING_CERTIFICATES,
                 )
             } else {
                 @Suppress("DEPRECATION")
-                activity.packageManager.getPackageInfo(
-                    activity.packageName,
+                context.packageManager.getPackageInfo(
+                    context.packageName,
                     PackageManager.GET_SIGNATURES,
                 )
             }
@@ -271,17 +378,17 @@ object NimbusPlugin {
         }
     }
 
-    private fun verifyApkSigner(activity: Activity, path: String): Boolean {
-        val own = ownSignature(activity) ?: return false
+    private fun verifyApkSigner(context: Context, path: String): Boolean {
+        val own = ownSignature(context) ?: return false
         val downloaded = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                activity.packageManager.getPackageArchiveInfo(
+                context.packageManager.getPackageArchiveInfo(
                     path,
                     PackageManager.GET_SIGNING_CERTIFICATES,
                 )
             } else {
                 @Suppress("DEPRECATION")
-                activity.packageManager.getPackageArchiveInfo(
+                context.packageManager.getPackageArchiveInfo(
                     path,
                     PackageManager.GET_SIGNATURES,
                 )

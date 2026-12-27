@@ -13,10 +13,12 @@ import 'package:voidrauvpn/services/windows_proxy.dart';
 /// The actual registry writes are Windows-only and cannot run on the test
 /// host: `reg.exe` does not exist here, so `apply()` fails closed and
 /// returns false. What *is* testable here is everything around the write —
-/// snapshot persistence, snapshot consumption/deletion, corrupt-snapshot
-/// handling, and the fallback's port matching (pure, already covered by
-/// `pointsAt` in windows_proxy_test.dart). The real `reg` write path is
-/// listed as not-done in the report.
+/// snapshot persistence, snapshot retention on a failed write-back
+/// (Phase 4: the snapshot is deleted only when `apply()` succeeds, so
+/// on this host it must survive `restore()` for a later retry),
+/// corrupt-snapshot handling, and the fallback's port matching (pure,
+/// already covered by `pointsAt` in windows_proxy_test.dart). The real
+/// `reg` write path is listed as not-done in the report.
 void main() {
   group('ProxyState with PAC (finding 20)', () {
     test('parseRegQuery reads AutoConfigURL', () {
@@ -106,14 +108,18 @@ void main() {
       expect(saved.server, isNull);
     });
 
-    test('restore() consumes the in-memory snapshot and deletes the file',
+    test('restore() deletes the snapshot only when the write-back lands',
         () async {
       await proxy.rememberOriginal();
       expect(await snapshotFile().exists(), isTrue);
       await proxy.restore();
-      expect(await snapshotFile().exists(), isFalse);
-      // A second restore is a no-op, not a crash.
+      // Phase 4: apply() fails on a non-Windows host, so the
+      // snapshot must be kept for retry; on Windows the verified
+      // write-back deletes it.
+      expect(await snapshotFile().exists(), !Platform.isWindows);
+      // A second restore retries (or no-ops), never crashes.
       await proxy.restore();
+      expect(await snapshotFile().exists(), !Platform.isWindows);
     });
 
     test('restore() honours a disk snapshot left by a hard-killed run',
@@ -127,7 +133,9 @@ void main() {
         autoConfigUrl: 'http://pac.example.com/proxy.pac',
       ).toJson()));
       await proxy.restore();
-      expect(await snapshotFile().exists(), isFalse);
+      // Kept when the write-back fails (non-Windows host), deleted
+      // only after a verified restore.
+      expect(await snapshotFile().exists(), !Platform.isWindows);
     });
 
     test('restore() deletes a corrupt disk snapshot instead of retrying it',

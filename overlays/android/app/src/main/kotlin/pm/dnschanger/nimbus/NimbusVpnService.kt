@@ -11,7 +11,10 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.service.quicksettings.TileService
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import hev.htproxy.TProxyService
@@ -27,6 +30,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Device VPN / local SOCKS harness around the Tunnel core.
@@ -48,7 +52,26 @@ import java.util.concurrent.atomic.AtomicLong
  *     lines attached, never an endless spinner.
  */
 class NimbusVpnService : VpnService() {
-    private val io: ExecutorService = Executors.newCachedThreadPool()
+    /** Every worker gets an uncaught-exception guard: a stray
+     *  InterruptedException (or any bug) in a pool thread must be logged,
+     *  never silently kill the monitor/start pipeline it was running. */
+    private val io: ExecutorService = Executors.newCachedThreadPool { r ->
+        Thread(r).apply {
+            setUncaughtExceptionHandler { _, e ->
+                Log.e(TAG, "VPN worker thread died", e)
+            }
+        }
+    }
+
+    /** Serializes the start pipeline against stop/revoke teardown.
+     *  Stop first invalidates the generation (the pipeline checks it at
+     *  every stage and aborts), then waits on this lock, so teardown can
+     *  never run concurrently with establish/core-start and leak or
+     *  double-own the TUN, bridge, or core. FGS promotion happens in
+     *  onStartCommand, before this lock is ever taken. */
+    private val pipelineLock = ReentrantLock()
+    private val teardownLock = Any()
+    @Volatile private var destroyed: Boolean = false
     @Volatile private var tun: ParcelFileDescriptor? = null
     @Volatile private var core: Process? = null
     // PID of the core this service instance spawned; never reaped as "orphan".
@@ -75,35 +98,114 @@ class NimbusVpnService : VpnService() {
     private val generation = AtomicLong(0)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Promote synchronously on EVERY path, before dispatching work:
+        // callers use startForegroundService(), and promotion used to
+        // happen inside the io-dispatched, lock-held start pipeline —
+        // a previous pipeline holding the lock (validation can take
+        // minutes) or a path that never promoted meant
+        // ForegroundServiceDidNotStartInTimeException and a dead process.
+        promote()
         when (intent?.action) {
             ACTION_STOP -> {
-                io.execute { stopTunnelFromIntent() }
-                return START_NOT_STICKY
+                try {
+                    io.execute { stopTunnelFromIntent() }
+                } catch (_: Exception) {
+                    stopSelf()
+                }
             }
             ACTION_START, null -> {
                 if (isRetired()) {
                     // A newer release exists: starting the tunnel here would
                     // keep a retired build alive without the UI ever knowing.
                     sendLog("a newer release is available — refusing to start this build")
-                    // The caller may have used startForegroundService(), which
-                    // must be answered with a notification before the service
-                    // goes away. It is destroyed again immediately.
-                    startForegroundCompat()
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                if (intent == null) {
+                    // System restart with no fresh user action: only
+                    // reconnect when the user opted into auto-connect AND
+                    // VPN consent is still live. Never resurrect a tunnel
+                    // the user revoked or never asked to auto-start.
+                    val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+                    if (!prefs.getBoolean("autoConnect", false) ||
+                        VpnService.prepare(this) != null
+                    ) {
+                        sendLog("restart without auto-connect/consent — staying down")
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
+                }
                 val extras = intent?.extras ?: lastExtras ?: extrasFromPrefs()
+                val mode = extras?.getString(EXTRA_MODE) ?: "vpn"
+                if (mode == "vpn" && VpnService.prepare(this) != null) {
+                    // Tile/widget/boot start after consent was revoked:
+                    // fail cleanly instead of establishing into the void.
+                    lastCoreError = "VPN permission not granted"
+                    publishPhase("error", lastCoreError)
+                    publishChrome()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 if (intent?.extras != null) lastExtras = Bundle(intent.extras!!)
-                io.execute { startTunnel(extras) }
+                try {
+                    io.execute { startTunnel(extras) }
+                } catch (_: Exception) {
+                    stopSelf()
+                }
+            }
+            else -> {
+                sendLog("unknown start action ${intent?.action} — staying down")
+                stopSelf()
             }
         }
-        return START_STICKY
+        // NOT_STICKY: a killed service must not auto-reconnect without
+        // the consent/auto-connect gate above ever running.
+        return START_NOT_STICKY
+    }
+
+    private fun promote() {
+        try {
+            startForegroundCompat()
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not promote NimbusVpnService to foreground", e)
+        }
+    }
+
+    override fun onRevoke() {
+        // Another VPN app (or the system) took the tunnel: tear down
+        // core/bridge/TUN and publish it, instead of leaving a core
+        // running against a revoked interface.
+        sendLog("VPN revoked by the system — tearing down")
+        generation.incrementAndGet()
+        running.set(false)
+        publishPhase("disconnected", "")
+        try {
+            io.execute { stopTunnelFromIntent() }
+        } catch (_: Exception) {
+            stopSelf()
+        }
+        super.onRevoke()
     }
 
     override fun onDestroy() {
+        destroyed = true
         generation.incrementAndGet()
-        teardownQuiet()
-        io.shutdownNow()
+        running.set(false)
+        flushLogs()
+        publishPhase("disconnected", "")
+        publishChrome()
+        if (pipelineLock.tryLock()) {
+            try {
+                teardownQuiet()
+            } finally {
+                pipelineLock.unlock()
+            }
+        }
+        // Else a start pipeline holds the lock: the generation bump
+        // makes it abort and tear down its own resources (bail()).
+        // shutdown(), not shutdownNow(): queued bridge/TUN close work
+        // must still run so the fd is not leaked or closed under HEV.
+        io.shutdown()
         super.onDestroy()
     }
 
@@ -119,9 +221,20 @@ class NimbusVpnService : VpnService() {
     // ------------------------------------------------------------------
 
     private fun startTunnel(extras: Bundle?) {
-        // Serialize pipelines: two rapid ACTION_START intents must not run two
-        // concurrent startTunnel bodies (they would reap each other's cores).
-        synchronized(this) {
+        if (destroyed) return
+        // Serialize pipelines against each other and against stop:
+        // two rapid ACTION_START intents must not run two concurrent
+        // bodies (they would reap each other's cores), and a stop must
+        // not tear down resources a pipeline is mid-establish on.
+        pipelineLock.lock()
+        try {
+            startTunnelLocked(extras)
+        } finally {
+            pipelineLock.unlock()
+        }
+    }
+
+    private fun startTunnelLocked(extras: Bundle?) {
         // A stale error from a previous session must not leak into this one.
         lastCoreError = ""
         // A repeated Connect restarts cleanly instead of stacking on top of a
@@ -259,7 +372,10 @@ class NimbusVpnService : VpnService() {
                 sendLog("Gateway cannot carry traffic; re-rolling endpoint")
                 stopCoreOnly()
                 awaitSocksPortReleased()
-                if (!isCurrent(session)) return
+                if (!isCurrent(session)) {
+                    bail(session)
+                    return
+                }
                 if (!startCoreWithMasqueFallback(bin, env, transport, session)) return bail(session)
                 if (!validateTrafficReady(session, attempts = 1)) {
                     throw IllegalStateException(
@@ -267,7 +383,10 @@ class NimbusVpnService : VpnService() {
                     )
                 }
             }
-            if (!isCurrent(session)) return
+            if (!isCurrent(session)) {
+                bail(session)
+                return
+            }
 
             publishChrome()
             publishPhase(
@@ -278,17 +397,25 @@ class NimbusVpnService : VpnService() {
         } catch (e: Throwable) {
             Log.e(TAG, "start failed", e)
             lastCoreError = e.message ?: "start failed"
-            if (running.get()) {
+            if (generation.get() != session) {
+                // Stopped/superseded mid-start: resources are this
+                // session's (pipelineLock), tear them down quietly.
+                teardownQuiet()
+            } else if (running.get()) {
                 emit("status", "error", lastCoreError)
                 stopTunnelQuietFail(session)
             }
         }
-        } // synchronized(this)
     }
 
     private fun bail(session: Long) {
         if (generation.get() == session) {
             stopTunnelQuietFail(session)
+        } else {
+            // Stop (or a newer start) superseded this session while it
+            // held pipelineLock: its TUN/bridge/core are still ours to
+            // release — skipping teardown here is the stop/start leak.
+            teardownQuiet()
         }
     }
 
@@ -305,6 +432,12 @@ class NimbusVpnService : VpnService() {
      * poll reports the error phase, not a clean disconnect.
      */
     private fun stopTunnelQuietFail(session: Long) {
+        if (generation.get() != session) {
+            // A user stop already superseded this session: never keep a
+            // kill-switch block (or publish an error) over their stop.
+            teardownQuiet()
+            return
+        }
         if (killSwitch && vpnMode && tun != null) {
             stopCoreOnly()
             try {
@@ -694,19 +827,31 @@ class NimbusVpnService : VpnService() {
         // locally with fake IPs and hands the bridge domain-name CONNECTs
         // instead, which ride TCP through the hop. Plain mode keeps the
         // real resolvers (UDP works there and stays untouched).
-        val useMapDns = dns &&
-            (env["AETHER_PSIPHON"] != null || env["AETHER_TOR"] != null)
+        // Active hop VALUES only (the tokens CoreLaunch sends): mere key
+        // presence — "off", "", a stale pref — must not switch DNS into
+        // mapdns mode. Compare values like the slowHop check does.
+        val hopActive = env["AETHER_PSIPHON"] in HOP_VALUES ||
+            env["AETHER_TOR"] in HOP_VALUES
+        val useMapDns = hopActive
         if (useMapDns) {
             builder.addDnsServer(MAPDNS_ADDRESS)
             // Fake-IP destinations must reach the bridge even when LAN
             // bypass keeps reserved ranges out of the public routes.
             builder.addRoute(MAPDNS_NETWORK, 4)
             sendLog("DNS via HEV mapdns (TCP-only hop in path)")
-        } else if (dns) {
-            // Both resolvers are public addresses covered by the tunnel
-            // routes, so lookups — including Private DNS — ride the tunnel.
+        } else {
+            // Tunnel DNS is forced, including in bypassLan mode: both
+            // resolvers are public addresses covered by the public
+            // routes, so lookups ride the tunnel. dns=false used to add
+            // no resolver at all, leaving the system/LAN resolver
+            // outside the tunnel in bypassLan mode — a DNS leak toggle.
+            // It is retained in the extras/prefs for compatibility but
+            // no longer opens that leak (fail closed).
             builder.addDnsServer("1.1.1.1")
             builder.addDnsServer("1.0.0.1")
+            if (!dns) {
+                sendLog("Private DNS off: tunnel DNS forced (no LAN resolver leak)")
+            }
         }
         // Per-app routing. The app itself must stay out of the tunnel in
         // every mode except an explicit include-list that names it (never
@@ -753,7 +898,7 @@ class NimbusVpnService : VpnService() {
 
         // A previous bridge worker that has not finished makes upstream
         // TProxyStartService a silent no-op; never start on top of it.
-        if (!awaitBridgeHandover()) {
+        if (!awaitBridgeHandover(session)) {
             lastCoreError = "The previous tunnel bridge has not shut down yet"
             emit("status", "error", lastCoreError)
             return false
@@ -778,9 +923,10 @@ class NimbusVpnService : VpnService() {
         return isCurrent(session)
     }
 
-    private fun awaitBridgeHandover(): Boolean {
+    private fun awaitBridgeHandover(session: Long): Boolean {
         val deadline = System.currentTimeMillis() + BRIDGE_HANDOVER_MS
         while (System.currentTimeMillis() < deadline) {
+            if (!isCurrent(session)) return false
             val alive = try {
                 TProxyService.TProxyIsRunning()
             } catch (_: Throwable) {
@@ -922,6 +1068,7 @@ class NimbusVpnService : VpnService() {
         for (attempt in 1..attempts) {
             if (!isCurrent(session)) return false
             for (target in TRAFFIC_TARGETS) {
+                if (!isCurrent(session)) return false
                 if (httpThroughSocks(target.first, target.second, readTimeoutMs)) return true
             }
         }
@@ -1014,13 +1161,19 @@ class NimbusVpnService : VpnService() {
     private fun monitor(session: Long, mode: String) {
         var failures = 0
         var tick = 0
+        var lastEmitMs = 0L
+        var lastPhase = ""
         while (isCurrent(session)) {
             val process = core
             if (process == null) {
                 // During stop/restart the core field is nulled first; that is
                 // teardown in progress, not a dead core. Skip this tick.
                 tick++
-                Thread.sleep(1000)
+                try {
+                    Thread.sleep(1000)
+                } catch (_: InterruptedException) {
+                    return
+                }
                 continue
             }
             val alive = try {
@@ -1052,6 +1205,10 @@ class NimbusVpnService : VpnService() {
                     if (stats != null && stats.size >= 4) {
                         upload = stats[1]
                         download = stats[3]
+                        // Keep the Dart status poll fresh without an
+                        // event broadcast every tick.
+                        liveUpload = upload
+                        liveDownload = download
                     }
                 } catch (_: Throwable) {
                 }
@@ -1069,6 +1226,7 @@ class NimbusVpnService : VpnService() {
                     emit("status", "reconnecting", "Tunnel stalled")
                     stopCoreOnly()
                     awaitSocksPortReleased()
+                    if (!isCurrent(session)) return
                     val bin = File(applicationInfo.nativeLibraryDir, "libaether.so")
                     val env = parseEnvironment(
                         lastExtras?.getStringArrayList(EXTRA_ENV) ?: arrayListOf(),
@@ -1086,6 +1244,12 @@ class NimbusVpnService : VpnService() {
                         startCore(bin, env)
                         waitForSocks(System.currentTimeMillis() + SOCKS_TIMEOUT_MS, session)
                     }
+                    if (!isCurrent(session)) {
+                        // User stopped during recovery: do not leave the
+                        // freshly restarted core running behind them.
+                        stopCoreOnly()
+                        return
+                    }
                     if (!recovered || !validateTrafficReady(session, 1)) {
                         lastCoreError = "Tunnel did not recover"
                         emit("status", "error", lastCoreError)
@@ -1096,7 +1260,15 @@ class NimbusVpnService : VpnService() {
                     emit("status", "connected", "Connection restored")
                 }
             }
-            emit("status", if (running.get()) "connected" else "disconnected", null)
+            // State-change emits are immediate (above); the periodic
+            // status is only a slow heartbeat, not a 2 s broadcast spam.
+            val phase = if (running.get()) "connected" else "disconnected"
+            val now = System.currentTimeMillis()
+            if (phase != lastPhase || now - lastEmitMs >= 30_000L) {
+                emit("status", phase, null)
+                lastPhase = phase
+                lastEmitMs = now
+            }
             try {
                 Thread.sleep(2_000)
             } catch (_: InterruptedException) {
@@ -1110,12 +1282,22 @@ class NimbusVpnService : VpnService() {
     // ------------------------------------------------------------------
 
     private fun stopTunnelFromIntent() {
+        // Invalidate first: a start pipeline holding pipelineLock checks
+        // the generation at every stage and aborts promptly. Then wait
+        // for the lock so teardown never races establish/core-start
+        // (the stop/start TUN+bridge+core leak).
         generation.incrementAndGet()
         running.set(false)
-        teardownQuiet()
-        publishPhase("disconnected", "")
-        publishChrome()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        flushLogs()
+        pipelineLock.lock()
+        try {
+            teardownQuiet()
+            publishPhase("disconnected", "")
+            publishChrome()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } finally {
+            pipelineLock.unlock()
+        }
         stopSelf()
     }
 
@@ -1125,6 +1307,14 @@ class NimbusVpnService : VpnService() {
      * phases are published only by the explicit start/stop/fail paths.
      */
     private fun teardownQuiet() {
+        // Monitor, stop, destroy, and a bailing start pipeline can all
+        // reach here; serialize so the TUN capture/close happens once.
+        synchronized(teardownLock) {
+            teardownQuietLocked()
+        }
+    }
+
+    private fun teardownQuietLocked() {
         bridgeStarted = false
         try {
             lanProxy.stop()
@@ -1233,6 +1423,7 @@ class NimbusVpnService : VpnService() {
         b.putBoolean(EXTRA_IPV6, p.getBoolean(EXTRA_IPV6, false))
         b.putBoolean(EXTRA_LAN_SHARE, p.getBoolean(EXTRA_LAN_SHARE, false))
         b.putString(EXTRA_TRANSPORT, p.getString(EXTRA_TRANSPORT, "h3"))
+        b.putBoolean("autoConnect", p.getBoolean("autoConnect", false))
         val env = (p.getString(EXTRA_ENV, "") ?: "").split("\u0001")
             .filter { it.contains('=') }
         b.putStringArrayList(EXTRA_ENV, ArrayList(env))
@@ -1285,6 +1476,15 @@ class NimbusVpnService : VpnService() {
             sendBroadcast(upd)
         } catch (_: Exception) {
         }
+        // QS tile mirrors real service state; ask it to re-listen now
+        // that the state changed (it never flips optimistically).
+        try {
+            TileService.requestListeningState(
+                this,
+                ComponentName(this, NimbusTileService::class.java),
+            )
+        } catch (_: Exception) {
+        }
     }
 
     private fun publishPhase(phase: String, message: String) {
@@ -1298,8 +1498,45 @@ class NimbusVpnService : VpnService() {
         Log.i(TAG, line)
     }
 
+    // Log batching: core log lines can arrive in bursts; coalesce them
+    // into one event per 500 ms (or 20 lines) instead of one broadcast +
+    // channel event per line. Status events flush pending logs first so
+    // ordering is preserved.
+    private val logLock = Any()
+    private val logBuffer = java.util.ArrayDeque<String>()
+    private val logHandler = Handler(Looper.getMainLooper())
+    private val logFlush = Runnable { flushLogs() }
+
+    private fun flushLogs() {
+        val joined: String
+        synchronized(logLock) {
+            if (logBuffer.isEmpty()) return
+            joined = logBuffer.joinToString("\n")
+            logBuffer.clear()
+        }
+        logHandler.removeCallbacks(logFlush)
+        emitNow("log", null, joined)
+    }
+
     private fun emit(type: String, phase: String?, message: String?) {
-        // Mirror what the broadcast carries into the companion, so the Dart
+        if (type == "log" && message != null) {
+            val full: Boolean
+            synchronized(logLock) {
+                logBuffer.addLast(message)
+                full = logBuffer.size >= 20
+                if (logBuffer.size == 1) {
+                    logHandler.postDelayed(logFlush, 500)
+                }
+            }
+            if (full) flushLogs()
+            return
+        }
+        flushLogs()
+        emitNow(type, phase, message)
+    }
+
+    private fun emitNow(type: String, phase: String?, message: String?) {
+        // Mirror what the event carries into the companion, so the Dart
         // side's status *poll* is as complete as the event stream: the live
         // meter reads whichever arrives first.
         liveDownload = download
@@ -1307,15 +1544,9 @@ class NimbusVpnService : VpnService() {
         liveEndpoint = endpoint
         liveProtocol = protocol
         liveSocksPort = socksPort
-        val i = Intent(ACTION_EVENT).setPackage(packageName)
-        i.putExtra("type", type)
-        i.putExtra("phase", phase)
-        i.putExtra("message", message)
-        i.putExtra("endpoint", endpoint)
-        i.putExtra("protocol", protocol)
-        i.putExtra("download", download)
-        i.putExtra("upload", upload)
-        sendBroadcast(i)
+        // No sendBroadcast(ACTION_EVENT): nothing in the app registers a
+        // receiver for it — it was pure per-event spam. The plugin event
+        // channel + status poll are the delivery paths.
         NimbusPlugin.emit(
             mapOf(
                 "type" to type,
@@ -1359,6 +1590,9 @@ class NimbusVpnService : VpnService() {
          *  destination. */
         const val MAPDNS_ADDRESS = "198.18.0.2"
         const val MAPDNS_NETWORK = "240.0.0.0"
+
+        /** AETHER_PSIPHON / AETHER_TOR values that mean a hop is in path. */
+        private val HOP_VALUES = setOf("only", "chain", "reverse")
 
         private const val SOCKS_TIMEOUT_MS = 60_000L
         private const val MASQUE_H3_PRIMARY_MS = 20_000L
