@@ -1,5 +1,22 @@
 # CHANGELOG — VoidrauVPN
 
+## v1.10.3: نمایش کشور خروجی / Exit country display
+
+- آی‌پی و کشور خروجی دیگر به یک سرویس وابسته نیست: چند سرویس مستقل
+  هم‌زمان از داخل تونل پرسیده می‌شوند و اولین پاسخ کامل روی کارت
+  می‌نشیند؛ اگر Psiphon یا سرویس اول پاسخ را رد کند (مثلاً به‌خاطر
+  شلوغی آی‌پی مشترک) کارت خالی نمی‌ماند.
+- پاسخ‌های JSON سرویس‌های موقعیت‌یابی دیگر ناقص خوانده نمی‌شوند و
+  دلیل هر پاسخ ناموفق در لاگ تشخیص ثبت می‌شود. تا وقتی کشور مشخص
+  نشده، جست‌وجو زودتر تکرار می‌شود.
+- The exit IP/country no longer depends on one service: several
+  independent HTTPS endpoints are raced through the tunnel and the
+  first complete answer fills the card, so a refused or rate-limited
+  answer through a shared Psiphon egress no longer leaves it blank.
+- Geo JSON answers are no longer read truncated, every failed
+  endpoint's reason lands in the Diagnostics log, and the lookup
+  retries sooner while the exit is still unknown.
+
 ## v1.10.2: کارت آمار زنده / Live stats dashboard
 
 - کارت آمار اتصال (مدت اتصال، سرعت و مجموع آپلود/دانلود) دیگر منتظر
