@@ -11,8 +11,11 @@ permissions:
 jobs:
   analyze:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0 # gitleaks scans history; shallow clone breaks it
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: "3.35.7"
@@ -50,10 +53,9 @@ jobs:
             test.txt
           if-no-files-found: ignore
           retention-days: 14
-      # Finding 24: report-only checks. Every step here is non-blocking
-      # (continue-on-error): coverage is currently low so there is no
-      # passing threshold, and audit/secret findings must not turn a green
-      # build red until they are triaged.
+      # Finding 24 (Phase 8): coverage + OSV stay report-only
+      # (continue-on-error) until triaged; gitleaks is now BLOCKING.
+      # `dart pub audit` never existed as a command, so it scanned nothing.
       - name: Print coverage summary
         continue-on-error: true
         shell: bash
@@ -82,12 +84,18 @@ jobs:
           path: coverage/lcov.info
           if-no-files-found: ignore
           retention-days: 14
-      - name: Dependency audit
+      - name: Dependency audit (OSV-Scanner, report-only until triaged)
         continue-on-error: true
-        run: dart pub audit
-      - name: Secret scanning (gitleaks)
-        continue-on-error: true
+        # TODO(Phase 8): SHA-pin once the v2.8.1 release commit is verified;
+        # do not pin an unverified SHA.
+        uses: google/osv-scanner-action/osv-scanner-action@v2.8.1
+        with:
+          scan-args: |-
+            --lockfile=pubspec.lock
+      - name: Secret scanning (gitleaks, blocking)
         uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish findings as check annotations
         if: failure()
         shell: bash
@@ -159,6 +167,7 @@ jobs:
 
   scripts:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Shell syntax
@@ -247,6 +256,7 @@ jobs:
 
   xray-configs:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2

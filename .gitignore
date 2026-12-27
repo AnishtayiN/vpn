@@ -11,6 +11,8 @@ coverage/
 *.iml
 *.lock
 !pubspec.lock
+# Rust lockfile must be committable for reproducible iOS core builds.
+!**/Cargo.lock
 .DS_Store
 android/.gradle/
 android/local.properties
@@ -28,6 +30,8 @@ key.properties
 /ios/
 # Android is generated from overlays/android + scripts/apply_overlays.py.
 /android/
+# Windows is scaffolded by `flutter create` + patched by apply_overlays.py.
+/windows/
 *.ipa
 *.xcarchive/
 *.dSYM/

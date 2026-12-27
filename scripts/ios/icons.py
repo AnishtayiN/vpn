@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Populate every Flutter-created iOS icon slot, including opaque store art."""
+"""Populate every Flutter-created iOS icon slot, including opaque store art.
+
+Requires Pillow (see scripts/ios/requirements.txt; ios.yml installs
+Pillow==11.3.0 into its venv).
+"""
 import json
 from pathlib import Path
 from PIL import Image

@@ -6,7 +6,6 @@ on:
       version:
         description: 'iOS marketing version (e.g. 1.1.0)'
         required: true
-        default: '1.1.0'
         type: string
       build_number:
         description: 'Unique increasing Apple build number; empty uses run number + attempt'
@@ -25,10 +24,12 @@ on:
         default: false
         type: boolean
   pull_request:
+    # iOS-relevant paths only; lib/test changes are gated by ci.yml and a
+    # macOS archive per Dart-only PR is wasted runner time (Phase 8).
     paths:
-      - 'lib/**'
-      - 'test/**'
       - 'pubspec.yaml'
+      - 'pubspec.lock'
+      - 'assets/**'
       - 'overlays/ios/**'
       - 'native/ios-core/**'
       - 'scripts/ios/**'
@@ -56,11 +57,13 @@ jobs:
     env:
       IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'pm.dnschanger.voidrauvpn' }}
       APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      # Fallback only for pull_request runs (no dispatch inputs); a manual
+      # dispatch must type the version explicitly (no stale default above).
       IOS_VERSION: ${{ inputs.version || '1.1.0' }}
       IOS_BUILD_NUMBER: ${{ inputs.build_number || format('{0}.{1}', github.run_number, github.run_attempt) }}
       IOS_UPLOAD: ${{ inputs.upload_testflight && 'true' || 'false' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Release metadata
         id: meta
         run: |
@@ -95,11 +98,13 @@ jobs:
           test -n "$XCODE" || { echo '::error::Runner lacks Xcode 26; update the macOS runner image'; exit 1; }
           sudo xcode-select -s "$XCODE/Contents/Developer"
           xcodebuild -version
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: '3.35.7'
           channel: stable
           cache: true
+      # TODO(Phase 8): SHA-pin ruby/setup-ruby once its v1 commit is verified
+      # (no known-good SHA in ci.yml/release.yml to reuse).
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.3'
@@ -181,7 +186,7 @@ jobs:
         run: bash scripts/ios/package_source.sh
       - name: Save signed IPA and corresponding source
         if: inputs.upload_testflight
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ steps.meta.outputs.artifact }}
           path: |
@@ -200,6 +205,10 @@ jobs:
           test -n "$ASC_KEY_ID" && test -n "$ASC_ISSUER_ID"
           IPA=$(find build/ios/ipa -name '*.ipa' -maxdepth 1 -print -quit)
           test -n "$IPA"
+          # TODO(Phase 8): altool is deprecated by Apple; migrate to
+          # iTMSTransporter/fastlane only after a signed TestFlight dry run
+          # proves API-key auth parity. Not changed blind: a broken upload
+          # step would strand a signed build.
           xcrun altool --upload-app --type ios --file "$IPA" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
           echo '### Uploaded to App Store Connect' >> "$GITHUB_STEP_SUMMARY"
           echo 'Apple must finish processing. Configure TestFlight groups, export compliance and external beta review in App Store Connect. This is not an App Store publication.' >> "$GITHUB_STEP_SUMMARY"
@@ -210,7 +219,7 @@ jobs:
           echo 'Compilation only: this archive is not installable and has not been uploaded. Enable upload_testflight after configuring Apple signing.' >> "$GITHUB_STEP_SUMMARY"
       - name: Save build logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: iOS-build-logs-${{ github.run_number }}-${{ github.run_attempt }}
           path: build/ios/logs/
@@ -241,7 +250,7 @@ jobs:
       CHANNEL_URL: 'https://t.me/Voidrau'
     steps:
       - name: Download the signed build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ needs.build.outputs.artifact }}
           path: staging

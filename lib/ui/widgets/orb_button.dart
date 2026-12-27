@@ -15,6 +15,7 @@ class OrbButton extends StatefulWidget {
     required this.onTap,
     this.mercury = true,
     this.size = 250,
+    this.focusNode,
   });
 
   final EnginePhase phase;
@@ -28,12 +29,17 @@ class OrbButton extends StatefulWidget {
   /// landscape, or large text scales.
   final double size;
 
+  /// Optional external focus node (Phase 8): the orb is keyboard
+  /// activatable (Enter/Space while focused), so a caller — or a test —
+  /// may own the node. Null uses an internal one.
+  final FocusNode? focusNode;
+
   @override
   State<OrbButton> createState() => _OrbButtonState();
 }
 
 class _OrbButtonState extends State<OrbButton>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   late final AnimationController _c = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 2400),
@@ -51,6 +57,27 @@ class _OrbButtonState extends State<OrbButton>
   late List<Color> _toColors = _palette(widget.phase);
 
   bool _pressed = false;
+  bool _focused = false;
+
+  /// Internal focus node, used only when the caller passes none. Always
+  /// created/disposed by this state; an external node stays the caller's.
+  final FocusNode _ownFocusNode = FocusNode(debugLabel: 'OrbButton');
+  FocusNode get _focusNode => widget.focusNode ?? _ownFocusNode;
+
+  /// Phase 8: Enter/Space activate the orb while it has keyboard focus
+  /// (desktop/web, switch access). Key-down only, so holding Space does
+  /// not toggle the tunnel repeatedly on key repeat.
+  KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter ||
+        key == LogicalKeyboardKey.space) {
+      widget.onTap();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
 
   static List<Color> _palette(EnginePhase phase) {
     switch (phase) {
@@ -132,6 +159,7 @@ class _OrbButtonState extends State<OrbButton>
   void dispose() {
     _c.dispose();
     _fade.dispose();
+    _ownFocusNode.dispose();
     super.dispose();
   }
 
@@ -185,65 +213,75 @@ class _OrbButtonState extends State<OrbButton>
           animation: Listenable.merge([_c, _fade]),
           builder: (context, _) {
             final colors = _currentColors;
-            return GestureDetector(
-              onTap: () {
-                HapticFeedback.mediumImpact();
-                widget.onTap();
-              },
-              onTapDown: (_) => setState(() => _pressed = true),
-              onTapUp: (_) => setState(() => _pressed = false),
-              onTapCancel: () => setState(() => _pressed = false),
-              child: AnimatedScale(
-                scale: _pressed ? 0.93 : 1.0,
-                duration: const Duration(milliseconds: 120),
-                child: SizedBox(
-                  width: widget.size,
-                  height: widget.size,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      gradient: SweepGradient(
-                        colors: [...colors, colors.first],
-                        transform: busy
-                            ? GradientRotation(_c.value * 6.283)
-                            : const GradientRotation(-0.6),
-                      ),
-                      boxShadow: [
-                        BoxShadow(
-                          color: (connected
-                                  ? VoidrauColors.cyan
-                                  : VoidrauColors.coral)
-                              .withValues(alpha: 0.35),
-                          blurRadius: 42,
-                          spreadRadius: 2,
+            return Focus(
+              focusNode: _focusNode,
+              onKeyEvent: _onKeyEvent,
+              onFocusChange: (focused) =>
+                  setState(() => _focused = focused),
+              child: GestureDetector(
+                onTap: () {
+                  HapticFeedback.mediumImpact();
+                  widget.onTap();
+                },
+                onTapDown: (_) => setState(() => _pressed = true),
+                onTapUp: (_) => setState(() => _pressed = false),
+                onTapCancel: () => setState(() => _pressed = false),
+                child: AnimatedScale(
+                  scale: _pressed ? 0.93 : 1.0,
+                  duration: const Duration(milliseconds: 120),
+                  child: SizedBox(
+                    width: widget.size,
+                    height: widget.size,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        // Phase 8: visible ring while keyboard-focused.
+                        border: _focused
+                            ? Border.all(color: Colors.white, width: 3)
+                            : null,
+                        gradient: SweepGradient(
+                          colors: [...colors, colors.first],
+                          transform: busy
+                              ? GradientRotation(_c.value * 6.283)
+                              : const GradientRotation(-0.6),
                         ),
-                      ],
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.all(8),
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          gradient: LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: widget.mercury
-                                ? [
-                                    colors[(_c.value * colors.length).floor() %
-                                        colors.length],
-                                    colors.last,
-                                    colors.first,
-                                  ]
-                                : colors,
+                        boxShadow: [
+                          BoxShadow(
+                            color: (connected
+                                    ? VoidrauColors.cyan
+                                    : VoidrauColors.coral)
+                                .withValues(alpha: 0.35),
+                            blurRadius: 42,
+                            spreadRadius: 2,
                           ),
+                        ],
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            gradient: LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: widget.mercury
+                                  ? [
+                                      colors[(_c.value * colors.length).floor() %
+                                          colors.length],
+                                      colors.last,
+                                      colors.first,
+                                    ]
+                                  : colors,
+                            ),
+                          ),
+                          child: widget.mercury
+                              ? CustomPaint(
+                                  painter:
+                                      _MercuryPainter(t: _c.value, colors: colors),
+                                  child: inner,
+                                )
+                              : inner,
                         ),
-                        child: widget.mercury
-                            ? CustomPaint(
-                                painter:
-                                    _MercuryPainter(t: _c.value, colors: colors),
-                                child: inner,
-                              )
-                            : inner,
                       ),
                     ),
                   ),

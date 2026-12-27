@@ -123,7 +123,7 @@ class _ConfigPageState extends State<ConfigPage> {
       ..xrayChainProxies = st.xrayChainProxies
       ..xrayChainExitId = st.xrayChainExitId;
     c.settings = keep;
-    c.persist();
+    unawaited(c.persist());
     if (mounted) {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(s.resetDone)));

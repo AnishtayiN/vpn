@@ -1,0 +1,2 @@
+# Python deps for scripts/ios/*.py (ios.yml installs this exact pin).
+Pillow==11.3.0
