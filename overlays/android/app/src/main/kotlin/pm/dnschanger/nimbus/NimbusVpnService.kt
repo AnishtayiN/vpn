@@ -16,7 +16,6 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.service.quicksettings.TileService
 import android.system.Os
-import android.system.OsConstants
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import hev.htproxy.TProxyService
@@ -967,13 +966,19 @@ class NimbusVpnService : VpnService() {
      * limit past the hard cap — setrlimit cannot do that, and depending on
      * the bridge build the failure is silent or fatal. Asking for exactly
      * the hard limit gets every descriptor the OS will actually grant.
-     * Os.getrlimit is API 21+ and minSdk is 24, so no reflection/guard is
-     * needed; the catch only covers exotic OEM kernels. An unlimited hard
-     * limit (rlim_max <= 0, i.e. RLIM_INFINITY) keeps the 65535 ceiling.
+     * android.system.Os has no public getrlimit, so read the hard limit
+     * from /proc/self/limits ("Max open files" row: soft, hard, units).
+     * An unlimited hard limit keeps the 65535 ceiling; any parse failure
+     * falls back to Android's typical 32768 hard cap.
      */
     private fun hevNoFileLimit(): Int {
         val hard = try {
-            Os.getrlimit(OsConstants.RLIMIT_NOFILE).rlim_max
+            File("/proc/self/limits").readLines()
+                .firstOrNull { it.startsWith("Max open files") }
+                ?.split(Regex("\\s+"))
+                ?.getOrNull(4)
+                ?.toLongOrNull()
+                ?: return 32768
         } catch (_: Throwable) {
             return 32768
         }

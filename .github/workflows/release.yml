@@ -312,6 +312,9 @@ jobs:
         uses: jwlawson/actions-setup-cmake@0d6a7d60b009d01c9e7523be22153ff8f19460d3 # v2
         with:
           cmake-version: '3.28.6'
+      - name: Install unzip (flutter-action setup.sh needs it; windows-2022 image lacks it)
+        shell: pwsh
+        run: choco install unzip --no-progress -y
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
