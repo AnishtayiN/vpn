@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET="${1:-${TARGET:-all}}"
 TARGET="$(echo "$TARGET" | tr '[:upper:]' '[:lower:]')"
-AETHER_TAG="${AETHER_TAG:-v2.4.0}"
-# Aether 2.4.0 needs Android 10 (API 29)+. Builds for Android 7-9 set
+AETHER_TAG="${AETHER_TAG:-v2.5.0}"
+# Aether 2.5.0 needs Android 10 (API 29)+. Builds for Android 7-9 set
 # AETHER_TAG to the legacy tag below, and then verify against the
 # aether_legacy_* digests in pins.json instead of the current ones.
 AETHER_LEGACY_TAG="${AETHER_LEGACY_TAG:-v2.3.0}"

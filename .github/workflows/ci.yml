@@ -219,6 +219,18 @@ jobs:
           # bridge that can run there.
           if "tun2socks-legacy.exe" not in script:
               sys.exit("fetch_cores.sh no longer stages tun2socks-legacy.exe")
+          # Aether tag cross-check (Phase 11): pins.json, the fetch
+          # script defaults and the release workflow must name the same
+          # modern + legacy cores, or a build silently ships another.
+          release = pathlib.Path(".github/workflows/release.yml").read_text()
+          for tag in (pins["aether"], pins["aether_legacy"]):
+              if f":-{tag}" not in script:
+                  sys.exit(f"fetch_cores.sh default is not {tag} from pins.json")
+              if tag not in release:
+                  sys.exit(f"release.yml never references {tag} from pins.json")
+          for key, digest in pins["sha256"].items():
+              if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                  sys.exit(f"pins.json sha256[{key}] is not a sha256 digest")
           print("pins.json and fetch_cores.sh agree")
           PY
       - name: Pinned Windows sidecar assets exist

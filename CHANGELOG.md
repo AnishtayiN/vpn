@@ -1,5 +1,32 @@
 # CHANGELOG — VoidrauVPN
 
+## v1.10.1: هستهٔ Aether 2.5.0 / Aether core 2.5.0
+
+- هستهٔ تونل برای اندروید ۱۰ به بالا و ویندوز به Aether v2.5.0 به‌روز شد
+  (هش‌ها با SHA256SUMS رسمی سنجیده شد)؛ اندروید ۷ تا ۹ همان هستهٔ 2.3.0
+  و APK قدیمی را نگه می‌دارد. revision مبدأ iOS هم به کامیت v2.5.0 رفت.
+- اسکن و اتصال سریع‌تر، اتصال دوبارهٔ h2 روی خطای 400، شروع سریع gool و
+  درست‌شدن Tor/Psiphon در اندرویدهای جدید و UDP با اشتراک LAN.
+- تنظیمات تازه: دست‌دهی از راه Psiphon (فقط h3؛ آخرین تلاش اتصال هوشمند)،
+  خروجی NAT64 برای gool (هلند/بریتانیا/فنلاند/آمریکا/خاموش)، بازکنندهٔ
+  HTTP/3 (STUN/QUIC v2)، نام‌های SNI چندتایی برای MASQUE و Tor از پروکسی
+  محلی SOCKS5 رمزدار (رمز فقط در فضای امن).
+- امنیت: گواهی ورود Zero Trust و دانلود بریج‌ها بررسی می‌شود، آدرس
+  گوش‌دادن نامعتبر پیش از اجرا با پیش‌فرض امن جایگزین و به کاربر گفته
+  می‌شود، و پروکسی محلی مرده دیگر مستقیم نمی‌رود.
+- Aether core updated to v2.5.0 for Android 10+ and Windows (digests
+  verified against the official SHA256SUMS.txt); Android 7–9 keeps the
+  v2.3.0 Legacy APK. iOS source revision moved to the v2.5.0 commit.
+- Faster scan/connect, h2 reconnect on 400, gool fast start, Tor/Psiphon
+  fixes on newer Android, LAN-share UDP fix.
+- New settings: handshake-via Psiphon (h3 only, Smart Connect's last
+  rung), gool NAT64 exit (NL/GB/FI/US/off), HTTP/3 opener (STUN/QUIC v2),
+  multi-name MASQUE SNI, Tor through a local password SOCKS5 proxy
+  (password in secure storage only).
+- Certificate verification for Zero Trust sign-in and bridge downloads;
+  invalid binds are sanitised with a localized warning; a dead upstream
+  proxy fails closed instead of going direct.
+
 ## v1.10.0: امنیت و پایداری / Security & stability overhaul
 
 - امنیت بک‌اند لایسنس و خود برنامه به‌طور کامل سفت شد؛ کیل‌سوییچ اندروید و

@@ -308,6 +308,76 @@ class _ConfigPageState extends State<ConfigPage> {
         },
         onSubmitted: _persistNow,
       ),
+      // Aether 2.5.0: handshake-via (h3 only; Smart Connect's last rung).
+      if (!Platform.isIOS) ...[
+        _label(s.handshakeVia),
+        Text(s.handshakeViaHelp,
+            style: TextStyle(
+                color: VoidrauTheme.mutedOf(context), fontSize: 12)),
+        const SizedBox(height: 8),
+        _dropdown(
+          st.handshakeVia.isEmpty ? 'off' : st.handshakeVia,
+          {
+            'off': s.off,
+            for (final cc in const ['DE', 'NL', 'GB', 'FI', 'US', 'SE', 'CH', 'AT', 'FR', 'PL'])
+              cc: '${countryLabel(cc, fa: s.isFa)} ($cc)',
+          },
+          (v) {
+            st.handshakeVia = v == 'off' ? '' : v;
+            c.persist();
+          },
+        ),
+      ],
+      // Aether 2.5.0: gool NAT64 exit (gool/smart only).
+      if (st.protocol == Protocol.gool ||
+          st.protocol == Protocol.smart) ...[
+        _label(s.goolNat64),
+        Text(s.goolNat64Help,
+            style: TextStyle(
+                color: VoidrauTheme.mutedOf(context), fontSize: 12)),
+        const SizedBox(height: 8),
+        _seg(st.goolNat64, {
+          'auto': s.nat64Auto,
+          'NL': 'NL',
+          'GB': 'GB',
+          'FI': 'FI',
+          'US': 'US',
+          'off': s.off,
+        }, (v) {
+          st.goolNat64 = v;
+          c.persist();
+        }, wrap: true),
+      ],
+      // Aether 2.5.0: h3 opener + multi-SNI (MASQUE family / smart).
+      if (st.protocol == Protocol.masque ||
+          st.protocol == Protocol.mim ||
+          st.protocol == Protocol.gool ||
+          st.protocol == Protocol.smart) ...[
+        _label(s.opener),
+        Text(s.openerHelp,
+            style: TextStyle(
+                color: VoidrauTheme.mutedOf(context), fontSize: 12)),
+        const SizedBox(height: 8),
+        _seg(st.opener, {
+          'auto': s.openerAuto,
+          'stun': s.openerStun,
+          'quic-v2': s.openerQuicV2,
+          'off': s.off,
+        }, (v) {
+          st.opener = v;
+          c.persist();
+        }, wrap: true),
+        _label(s.masqueSni),
+        _SyncedTextField(
+          value: st.masqueSni.join(', '),
+          helperText: s.masqueSniHelp,
+          onChanged: (v) {
+            st.masqueSni = v.split(',');
+            _persistSoon();
+          },
+          onSubmitted: _persistNow,
+        ),
+      ],
     ];
   }
 
@@ -596,6 +666,20 @@ class _ConfigPageState extends State<ConfigPage> {
                   helperText: s.torCountryHelp,
                   onChanged: (v) {
                     st.torCountry = v;
+                    _persistSoon();
+                  },
+                  onSubmitted: _persistNow,
+                ),
+                // Aether 2.5.0 (#164): Tor through a local
+                // password-authenticated SOCKS5 proxy. Shown redacted
+                // after save; the password lives in secure storage.
+                _label(s.torUpstream),
+                _SyncedTextField(
+                  value: VpnSettings.redactedTorUpstream(
+                      st.torUpstreamProxy),
+                  helperText: s.torUpstreamHelp,
+                  onChanged: (v) {
+                    st.torUpstreamProxy = v.trim();
                     _persistSoon();
                   },
                   onSubmitted: _persistNow,

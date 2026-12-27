@@ -42,7 +42,7 @@ env:
   # TODO(Phase 8): pin an exact Go patch (1.27.x) once the current patch is
   # verified against xray/go.mod; setup-go resolves the newest 1.27 patch.
   GO_VERSION: "1.27"
-  AETHER_TAG: "v2.4.0"
+  AETHER_TAG: "v2.5.0"
   AETHER_LEGACY_TAG: "v2.3.0"
   HEV_TAG: "2.17.1"
   CHANNEL_URL: "https://t.me/Voidrau"
@@ -120,7 +120,7 @@ jobs:
     #  - legacy: Aether 2.3.0, minSdk 24, for Android 7-9. Its files carry a
     #    -Legacy suffix so a user on an old phone never picks the modern
     #    APK by mistake. It does NOT build an .aab.
-    #  - modern: Aether 2.4.0, minSdk 29, for Android 10+. Its files keep
+    #  - modern: Aether 2.5.0, minSdk 29, for Android 10+. Its files keep
     #    the historic names, and it builds the .aab — Play filters an .aab
     #    by minSdk, so old devices are simply not offered it.
     strategy:
@@ -132,7 +132,7 @@ jobs:
             suffix: -Legacy
             build_aab: false
           - variant: modern
-            aether_tag: v2.4.0
+            aether_tag: v2.5.0
             min_sdk: 29
             suffix: ""
             build_aab: true
@@ -369,7 +369,7 @@ jobs:
       - name: Build Windows
         env:
           CMAKE_GENERATOR: "Visual Studio 17 2022"
-        run: flutter build windows --release --dart-define=VOIDRAU_VERSION=${{ needs.version.outputs.version }} --dart-define=VOIDRAU_LICENSE_API=https://voidrau.massagetoanishtayin.workers.dev
+        run: flutter build windows --release --dart-define=VOIDRAU_VERSION=${{ needs.version.outputs.version }} --dart-define=VOIDRAU_AETHER_VERSION=v2.5.0 --dart-define=VOIDRAU_LICENSE_API=https://voidrau.massagetoanishtayin.workers.dev
       - name: Stage sidecars
         shell: pwsh
         run: |
@@ -503,11 +503,11 @@ jobs:
 
           ### Downloads — read this first on Android
           - **Android 10 and newer:** use the plain Android APKs below — they
-            bundle Aether 2.4.0.
+            bundle Aether 2.5.0.
           - **Android 7, 8 and 9:** use ONLY the files with `-Legacy` in the
             name — they bundle Aether 2.3.0, the last core that runs on
             Android 7-9. The plain APKs will not install on those phones.
-          - \`VoidrauVPN-v${VERSION}-Android-Universal.apk\` — Android 10+ (all ABIs, Aether 2.4.0)
+          - \`VoidrauVPN-v${VERSION}-Android-Universal.apk\` — Android 10+ (all ABIs, Aether 2.5.0)
           - \`VoidrauVPN-v${VERSION}-Android-arm64-v8a.apk\` — Android 10+, 64-bit ARM (most phones)
           - \`VoidrauVPN-v${VERSION}-Android-armeabi-v7a.apk\` — Android 10+, 32-bit ARM
           - \`VoidrauVPN-v${VERSION}-Android-x86_64.apk\` — Android 10+, 64-bit x86 emulators
@@ -515,8 +515,8 @@ jobs:
           - \`VoidrauVPN-v${VERSION}-Android-Legacy-arm64-v8a.apk\` — Android 7-9, 64-bit ARM
           - \`VoidrauVPN-v${VERSION}-Android-Legacy-armeabi-v7a.apk\` — Android 7-9, 32-bit ARM
           - \`VoidrauVPN-v${VERSION}-Android-Legacy-x86_64.apk\` — Android 7-9, 64-bit x86 emulators
-          - \`VoidrauVPN-v${VERSION}-Android.aab\` — Play App Bundle (Android 10+, Aether 2.4.0)
-          - \`VoidrauVPN-v${VERSION}-Windows-x64-Installer.exe\` — Windows 8.1 through 11 (x64, Aether 2.4.0)
+          - \`VoidrauVPN-v${VERSION}-Android.aab\` — Play App Bundle (Android 10+, Aether 2.5.0)
+          - \`VoidrauVPN-v${VERSION}-Windows-x64-Installer.exe\` — Windows 8.1 through 11 (x64, Aether 2.5.0)
           - \`VoidrauVPN-v${VERSION}-Windows-x64-Portable.zip\` — portable Windows build
 
           Installing over an older version keeps your settings. The in-app updater

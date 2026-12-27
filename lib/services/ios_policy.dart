@@ -16,6 +16,10 @@ class IosPolicy {
     // transports are separate binaries: the second hop and the standalone
     // Psiphon/Tor modes are unavailable here.
     settings.secondHop = SecondHop.off;
+    // Handshake-via starts Psiphon and the Tor upstream proxy only
+    // serves Tor modes: both are unavailable here for the same reason.
+    settings.handshakeVia = '';
+    settings.torUpstreamProxy = '';
     settings.standaloneMode = StandaloneMode.standard;
     // Xray is Android-only: a stale xrayMode stored on another device must
     // never survive on iOS either.

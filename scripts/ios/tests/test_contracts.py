@@ -36,7 +36,10 @@ class ContractTests(unittest.TestCase):
         # hops off so Dart never emits them there). Every other Dart key
         # must be in the Swift allowlist.
         forbidden = {k for k in keys
-                     if k.startswith(('AETHER_PSIPHON', 'AETHER_TOR'))}
+                     if k.startswith(('AETHER_PSIPHON', 'AETHER_TOR'))
+                     # 2.5.0: handshake-via starts Psiphon; upstream is
+                     # the Tor local-proxy path. Same iOS rejection.
+                     or k in ('AETHER_HANDSHAKE_VIA', 'AETHER_UPSTREAM')}
         self.assertTrue(forbidden, 'expected Dart to name psiphon/tor keys')
         self.assertFalse(forbidden & allowed,
                          f'Swift validator must reject: {forbidden & allowed}')
