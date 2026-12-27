@@ -39,7 +39,7 @@ class OrbButton extends StatefulWidget {
 }
 
 class _OrbButtonState extends State<OrbButton>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   late final AnimationController _c = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 2400),
