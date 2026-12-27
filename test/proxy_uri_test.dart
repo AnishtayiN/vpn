@@ -279,16 +279,16 @@ void main() {
       );
     });
 
-    test('vmess with a non-numeric port yields port 0, not a crash', () {
+    test('vmess with a non-numeric port is rejected', () {
       final json = jsonEncode({
         'add': 'example.com',
         'port': 'notaport',
         'id': '11111111-2222-4333-8444-555555555555',
       });
-      final p = ProxyUri.parse(
-          'vmess://${base64Encode(utf8.encode(json))}');
-      expect(p.port, 0);
-      expect(p.server, 'example.com');
+      expect(
+        () => ProxyUri.parse('vmess://${base64Encode(utf8.encode(json))}'),
+        throwsA(isA<FormatException>()),
+      );
     });
   });
 
@@ -348,14 +348,12 @@ void main() {
       expect(p['security'], 'tls');
     });
 
-    test('an out-of-range port is passed through unvalidated (no silent '
-        'rewrite)', () {
-      // The parser does not range-check ports today: pin the behaviour so
-      // a future validation change is a deliberate decision, not an
-      // accident. Downstream config builders must validate.
-      final p = ProxyUri.parse(
-          'vless://11111111-2222-4333-8444-555555555555@example.com:99999');
-      expect(p.port, 99999);
+    test('an out-of-range port is rejected', () {
+      expect(
+        () => ProxyUri.parse(
+            'vless://11111111-2222-4333-8444-555555555555@example.com:99999'),
+        throwsA(isA<FormatException>()),
+      );
     });
 
     test('ss:// with a whitespace-padded base64 blob still decodes', () {

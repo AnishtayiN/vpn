@@ -14,8 +14,11 @@
 // picked on Wi-Fi is not replayed on mobile data (different path, different
 // gateway pool — Aethon learned this the hard way: cache hit rate zero).
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'app_log.dart';
 
 /// One accepted tunnel's dial facts.
 class ExitPin {
@@ -64,15 +67,64 @@ class ExitPin {
   }
 }
 
-/// Which network the device is on right now, as a coarse fingerprint.
-/// Interface names differ per platform; the carrier/wifi split is what matters.
+/// Which network the device is on right now, as a coarse fingerprint:
+/// `wifi`, `mobile`, `ethernet`, a `+`-joined combination, or '' when it
+/// cannot be told (the pin then applies to every network — still better
+/// than no pin at all).
+///
+/// Implemented from the OS interface list (Phase 5.11; the old stub always
+/// returned '', so the network keying documented above never happened).
+/// Only interface *kinds* are used, never addresses, so the stored value
+/// identifies no network. Our own tunnel interfaces are ignored — the pin
+/// is saved while the tunnel is up, and `tun0` must not become the key.
 Future<String> currentNetworkKind() async {
-  // Platform.networkInterfaces would need connectivity_plus; keep this
-  // dependency-free: the controller passes what it knows. Android reports
-  // through the engine event stream; elsewhere an empty kind is fine (the pin
-  // just applies to every network — the pre-Aethon behaviour, still better
-  // than no pin at all).
-  return '';
+  try {
+    final interfaces = await NetworkInterface.list(
+      includeLoopback: false,
+      includeLinkLocal: false,
+    );
+    return networkKindOfNames(interfaces.map((i) => i.name));
+  } catch (e) {
+    AppLog.report('exit_pin.currentNetworkKind', e);
+    return '';
+  }
+}
+
+/// Pure classifier behind [currentNetworkKind], for unit tests.
+String networkKindOfNames(Iterable<String> names) {
+  final kinds = <String>{};
+  for (final raw in names) {
+    final name = raw.trim().toLowerCase();
+    if (name.isEmpty) continue;
+    // Our own capture (and other VPNs'): never the underlying network.
+    if (name.startsWith('tun') ||
+        name.startsWith('utun') ||
+        name.startsWith('wg') ||
+        name.startsWith('ppp') ||
+        name.contains('voidrau') ||
+        name.contains('wintun')) {
+      continue;
+    }
+    if (name.contains('wi-fi') ||
+        name.contains('wifi') ||
+        name.startsWith('wlan') ||
+        name.startsWith('wl') ||
+        name == 'en0') {
+      kinds.add('wifi');
+    } else if (name.startsWith('rmnet') ||
+        name.startsWith('ccmni') ||
+        name.startsWith('pdp') ||
+        name.contains('cellular') ||
+        name.contains('mobile')) {
+      kinds.add('mobile');
+    } else if (name.contains('ethernet') ||
+        name.startsWith('eth') ||
+        name.startsWith('en')) {
+      kinds.add('ethernet');
+    }
+  }
+  final sorted = kinds.toList()..sort();
+  return sorted.join('+');
 }
 
 /// Loads the stored pin for [network]; null when absent, stale, or for a
@@ -92,7 +144,8 @@ Future<ExitPin?> loadExitPin(String network) async {
       return null;
     }
     return pin;
-  } catch (_) {
+  } catch (e) {
+    AppLog.report('exit_pin.load', e);
     return null;
   }
 }
@@ -103,8 +156,10 @@ Future<void> storeExitPin(ExitPin pin) async {
   try {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('exitPin', jsonEncode(pin.toJson()));
-  } catch (_) {
-    // A failed write costs one extra scan next time; never fatal.
+  } catch (e) {
+    // A failed write costs one extra scan next time; never fatal, but
+    // no longer silent either.
+    AppLog.report('exit_pin.store', e);
   }
 }
 
@@ -114,5 +169,7 @@ Future<void> invalidateExitPin() async {
   try {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('exitPin');
-  } catch (_) {}
+  } catch (e) {
+    AppLog.report('exit_pin.invalidate', e);
+  }
 }

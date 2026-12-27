@@ -3,7 +3,10 @@ import 'dart:io';
 
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
+
 import 'package:path/path.dart' as p;
+
+import 'app_log.dart';
 
 /// Windows core-only updates: when a release changes nothing but the
 /// tunnel core files, refresh just those files in place from the
@@ -289,7 +292,9 @@ class CoreUpdater {
             final target = File(e.key);
             if (await target.exists()) await target.delete();
             await File(e.value).rename(e.key);
-          } catch (_) {}
+          } catch (e) {
+            AppLog.report('core_update.rollback', e);
+          }
         }
         for (final rel in touched) {
           try {

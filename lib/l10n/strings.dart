@@ -906,9 +906,12 @@ class S {
   String get countryRecommended => isFa ? 'پیشنهادی' : 'Recommended';
   String get countryAll => isFa ? 'همه کشورها' : 'All countries';
   String get countryChoose => isFa ? 'انتخاب کشور' : 'Choose country';
+  String get chainSecretSaveFailed => isFa
+      ? 'ذخیرهٔ امن لینک پروکسی ناموفق بود؛ تنظیمات ذخیره نشد تا اطلاعات پروکسی از بین نرود.'
+      : 'Secure storage refused a proxy link; settings were not saved, so its credentials are not lost.';
   String get countryPingNote => isFa
-      ? 'پینگ کنار هر کشور، آخرین اندازه‌گیری واقعی از اتصال‌هایی است که از همان کشور خارج شده‌اند؛ «—» یعنی هنوز اندازه‌گیری نشده.'
-      : 'The ping beside each country is the last real measurement from connections that exited there; "—" means not measured yet.';
+      ? 'زمان کنار هر کشور، آخرین رفت‌وبرگشت واقعی درخواست HTTP از تونلی است که از همان کشور خارج شده (پینگ ICMP نیست)؛ «—» یعنی هنوز اندازه‌گیری نشده.'
+      : 'The time beside each country is the last real HTTP request round trip through a tunnel that exited there (not an ICMP ping); "—" means not measured yet.';
   String countryExit(String code, bool psiphon) => isFa
       ? '$code • خروجی ${psiphon ? 'Psiphon' : 'Tor'}'
       : '$code • ${psiphon ? 'Psiphon' : 'Tor'} exit';

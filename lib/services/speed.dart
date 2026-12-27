@@ -23,6 +23,12 @@ class RateMeter {
   int? _lastDown;
   int? _lastUp;
   DateTime? _at;
+
+  /// Which counter domain the baseline belongs to (core `--stats` vs the
+  /// bridge/status counters). The two domains count different bytes, so
+  /// alternating between them read as "counter went backwards" and zeroed
+  /// the graph (Phase 5.3): a source change re-baselines instead.
+  String? _source;
   double _down = 0;
   double _up = 0;
   final List<double> _downHistory = [];
@@ -51,8 +57,19 @@ class RateMeter {
   /// Feeds a new absolute reading. A counter that went *backwards* is a fresh
   /// session (the tunnel restarted), so the meter resets instead of reporting a
   /// negative rate.
-  void update(int downBytes, int upBytes, {DateTime? at}) {
+  void update(int downBytes, int upBytes, {DateTime? at, String? source}) {
     final now = at ?? DateTime.now();
+    if (source != null && _source != null && source != _source) {
+      // A different counter domain: take this reading as the new baseline
+      // and keep the current rate — the next reading from this source
+      // produces a real delta. Never a backwards-counter reset.
+      _source = source;
+      _lastDown = downBytes;
+      _lastUp = upBytes;
+      _at = now;
+      return;
+    }
+    if (source != null) _source = source;
     final lastDown = _lastDown;
     final lastUp = _lastUp;
     final lastAt = _at;
@@ -84,6 +101,7 @@ class RateMeter {
     _lastDown = null;
     _lastUp = null;
     _at = null;
+    _source = null;
     _down = 0;
     _up = 0;
     _downHistory.clear();

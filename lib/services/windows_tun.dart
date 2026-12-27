@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'app_log.dart';
+
 /// The userspace bridge that carries the SOCKS5 stream into the WinTUN device.
 ///
 /// VoidrauVPN ships more than one on purpose, because a single bridge cannot cover
@@ -80,12 +82,16 @@ class WindowsBuild {
       final r = await Process.run('reg', ['query', key]);
       final b = parseRegQuery('${r.stdout}');
       if (b > 0) return WindowsBuild(b);
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('windows_build.registry', e);
+    }
     try {
       final r = await Process.run('cmd', ['/c', 'ver']);
       final b = parseVer('${r.stdout}');
       if (b > 0) return WindowsBuild(b);
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('windows_build.ver', e);
+    }
     return unknown;
   }
 }
@@ -380,11 +386,15 @@ class Elevation {
     try {
       final r = await Process.run('whoami', ['/groups']);
       if (r.exitCode == 0) return parseWhoamiGroups('${r.stdout}');
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('elevation.whoami', e);
+    }
     try {
       final r = await Process.run('net', ['session']);
       return r.exitCode == 0;
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('elevation.netSession', e);
+    }
     return false;
   }
 }
@@ -463,6 +473,18 @@ class HevConfig {
   static const String mapDnsNetwork = '240.0.0.0';
   static const String mapDnsNetmask = '240.0.0.0';
 
+  /// The log level handed to hev, whitelisted to the same five levels
+  /// validated for the Aether env (`core_args.dart`): the value is
+  /// interpolated into YAML, so anything else — a hand-edited preference
+  /// carrying a newline, say — must never reach the file (Phase 5.10).
+  static String safeLogLevel(String raw) =>
+      switch (raw.trim().toLowerCase()) {
+        'error' || 'warn' || 'info' || 'debug' || 'trace' =>
+          raw.trim().toLowerCase(),
+        _ => 'info',
+      };
+
+
   /// Deliberately **no** `tunnel.ipv4`: hev would stamp a /32 on the adapter
   /// and then fight with the `netsh ... set address` (/30) that the routing
   /// code needs. VoidrauVPN owns address, DNS and routes for every bridge, so the
@@ -499,6 +521,7 @@ class HevConfig {
     bool fast = false,
   }) {
     final tcpBuffer = fast ? 131072 : 65536;
+    final level = safeLogLevel(logLevel);
     // The TCP splice buffer lives on the worker's own stack (upstream's rule:
     // size + 20480), and the old fixed 32768 with a 65536 buffer was an
     // overflow waiting to happen.
@@ -512,9 +535,11 @@ class HevConfig {
       ..writeln('  max-session-count: 0')
       ..writeln('  connect-timeout: 15000')
       ..writeln('  limit-nofile: 65535')
-      ..writeln('  log-level: $logLevel')
+      ..writeln('  log-level: $level')
       ..writeln('tunnel:')
-      ..writeln("  name: '$adapterName'")
+      // YAML single-quoted scalar: a quote in the name is doubled, so it
+      // cannot break out of the value.
+      ..writeln("  name: '${adapterName.replaceAll("'", "''")}'")
       ..writeln('  mtu: $mtu')
       ..writeln("  icmp: 'reply'");
     if (ipv6) b.writeln("  ipv6: 'fc00::1'");

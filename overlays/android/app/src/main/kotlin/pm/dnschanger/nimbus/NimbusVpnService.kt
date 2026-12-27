@@ -15,6 +15,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.service.quicksettings.TileService
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import hev.htproxy.TProxyService
@@ -260,7 +262,11 @@ class NimbusVpnService : VpnService() {
             val dns = extras?.getBoolean(EXTRA_DNS, true) != false
             val splitMode = extras?.getString(EXTRA_SPLIT_MODE) ?: "off"
             val splitApps = extras?.getStringArrayList(EXTRA_SPLIT_APPS) ?: arrayListOf()
-            socksPort = extras?.getInt(EXTRA_SOCKS_PORT, 1819) ?: 1819
+            // Clamp like devicePort below: a stale/corrupt extra (0, negative,
+            // >65535) would otherwise be baked into AETHER_SOCKS and every
+            // socket connect, failing the whole session opaquely.
+            socksPort = (extras?.getInt(EXTRA_SOCKS_PORT, 1819) ?: 1819)
+                .takeIf { it in 1024..65535 } ?: 1819
             // The app sends this explicitly; a stale intent (QS tile / boot
             // receiver with prefs from before the chain fix) does not have
             // it, so fall back to the env the app already sends — a chain
@@ -954,6 +960,26 @@ class NimbusVpnService : VpnService() {
      * core's own tier cannot help with traffic the bridge has not handed over
      * yet.
      */
+    /**
+     * `limit-nofile` for the bridge, clamped to this process's hard
+     * RLIMIT_NOFILE. Android caps app processes at a 32768 hard limit on
+     * typical devices, so the old fixed 65535 asked hev to raise the soft
+     * limit past the hard cap — setrlimit cannot do that, and depending on
+     * the bridge build the failure is silent or fatal. Asking for exactly
+     * the hard limit gets every descriptor the OS will actually grant.
+     * Os.getrlimit is API 21+ and minSdk is 24, so no reflection/guard is
+     * needed; the catch only covers exotic OEM kernels. An unlimited hard
+     * limit (rlim_max <= 0, i.e. RLIM_INFINITY) keeps the 65535 ceiling.
+     */
+    private fun hevNoFileLimit(): Int {
+        val hard = try {
+            Os.getrlimit(OsConstants.RLIMIT_NOFILE).rlim_max
+        } catch (_: Throwable) {
+            return 32768
+        }
+        return if (hard > 0) minOf(65535L, hard).toInt().coerceAtLeast(1) else 65535
+    }
+
     private fun writeHevConfig(
         ipv6: Boolean,
         useMapDns: Boolean,
@@ -974,7 +1000,7 @@ class NimbusVpnService : VpnService() {
             writer.write("  udp-recv-buffer-size: $udpRecv\n")
             writer.write("  max-session-count: 0\n")
             writer.write("  connect-timeout: 15000\n")
-            writer.write("  limit-nofile: 65535\n")
+            writer.write("  limit-nofile: ${hevNoFileLimit()}\n")
             writer.write("  log-level: warn\n")
             writer.write("tunnel:\n")
             writer.write("  mtu: $tunMtu\n")
@@ -1148,7 +1174,15 @@ class NimbusVpnService : VpnService() {
             b = input.read()
             if (b < 0) break
             buffer.write(b)
-            matched = if (b.toByte() == pattern[matched]) matched + 1 else 0
+            // On mismatch the byte may itself start the terminator (e.g.
+            // "\r\n\r" followed by "\r\n\r\n": the second \r both breaks
+            // the partial match and begins the real one). Resetting to 0
+            // there misses the header end and reads on to the cap.
+            matched = when {
+                b.toByte() == pattern[matched] -> matched + 1
+                b.toByte() == pattern[0] -> 1
+                else -> 0
+            }
             if (matched == 4) return buffer.toString("UTF-8")
         }
         return if (buffer.size() > 0) buffer.toString("UTF-8") else null
@@ -1366,6 +1400,44 @@ class NimbusVpnService : VpnService() {
     // Plumbing (unchanged contracts with tile/widget/plugin)
     // ------------------------------------------------------------------
 
+    /**
+     * Env lines are persisted as one string joined by \u0001 (see
+     * persistLast/extrasFromPrefs). A value containing that control char
+     * would split into a bogus extra line on restore — at best corrupting
+     * the value, at worst injecting an arbitrary KEY=value the app never
+     * sent. Escape backslash first, then the delimiter as the literal
+     * six characters \u0001, so the round-trip is exact. Decoding leaves
+     * any other backslash sequence untouched, so prefs written before
+     * escaping existed still restore as before (unless they contained a
+     * doubled backslash or the literal text \u0001, neither of which a
+     * real env value here carries).
+     */
+    private fun escapeEnvLine(line: String): String =
+        line.replace("\\", "\\\\").replace("\u0001", "\\u0001")
+
+    private fun unescapeEnvLine(line: String): String {
+        if (!line.contains('\\')) return line
+        val out = StringBuilder(line.length)
+        var i = 0
+        while (i < line.length) {
+            when {
+                line.startsWith("\\\\", i) -> {
+                    out.append('\\')
+                    i += 2
+                }
+                line.startsWith("\\u0001", i) -> {
+                    out.append('\u0001')
+                    i += 6
+                }
+                else -> {
+                    out.append(line[i])
+                    i++
+                }
+            }
+        }
+        return out.toString()
+    }
+
     private fun persistLast(extras: Bundle?, envLines: List<String>) {
         extras ?: return
         lastExtras = Bundle(extras)
@@ -1381,12 +1453,17 @@ class NimbusVpnService : VpnService() {
                 EXTRA_SPLIT_APPS,
                 extras.getStringArrayList(EXTRA_SPLIT_APPS)?.joinToString(","),
             )
-            .putInt(EXTRA_SOCKS_PORT, extras.getInt(EXTRA_SOCKS_PORT, 1819))
+            .putInt(
+                EXTRA_SOCKS_PORT,
+                extras.getInt(EXTRA_SOCKS_PORT, 1819)
+                    .takeIf { it in 1024..65535 } ?: 1819,
+            )
             .putInt(
                 EXTRA_DEVICE_PORT,
                 extras.getInt(
                     EXTRA_DEVICE_PORT,
-                    extras.getInt(EXTRA_SOCKS_PORT, 1819),
+                    extras.getInt(EXTRA_SOCKS_PORT, 1819)
+                        .takeIf { it in 1024..65535 } ?: 1819,
                 ),
             )
             .putInt(EXTRA_MTU, extras.getInt(EXTRA_MTU, 1400))
@@ -1396,7 +1473,11 @@ class NimbusVpnService : VpnService() {
             .putBoolean(EXTRA_LAN_SHARE, extras.getBoolean(EXTRA_LAN_SHARE, false))
             .putString(EXTRA_TRANSPORT, extras.getString(EXTRA_TRANSPORT, "h3"))
             .putBoolean("autoConnect", extras.getBoolean("autoConnect", false))
-            .putString(EXTRA_ENV, (extras.getStringArrayList(EXTRA_ENV) ?: ArrayList(envLines)).joinToString("\u0001"))
+            .putString(
+                EXTRA_ENV,
+                (extras.getStringArrayList(EXTRA_ENV) ?: ArrayList(envLines))
+                    .joinToString("\u0001") { escapeEnvLine(it) },
+            )
             .apply()
     }
 
@@ -1412,10 +1493,18 @@ class NimbusVpnService : VpnService() {
             EXTRA_SPLIT_APPS,
             ArrayList(apps.split(",").filter { it.isNotEmpty() }),
         )
-        b.putInt(EXTRA_SOCKS_PORT, p.getInt(EXTRA_SOCKS_PORT, 1819))
+        b.putInt(
+            EXTRA_SOCKS_PORT,
+            p.getInt(EXTRA_SOCKS_PORT, 1819)
+                .takeIf { it in 1024..65535 } ?: 1819,
+        )
         b.putInt(
             EXTRA_DEVICE_PORT,
-            p.getInt(EXTRA_DEVICE_PORT, p.getInt(EXTRA_SOCKS_PORT, 1819)),
+            p.getInt(
+                EXTRA_DEVICE_PORT,
+                p.getInt(EXTRA_SOCKS_PORT, 1819)
+                    .takeIf { it in 1024..65535 } ?: 1819,
+            ),
         )
         b.putInt(EXTRA_MTU, p.getInt(EXTRA_MTU, 1400))
         b.putBoolean(EXTRA_KILL, p.getBoolean(EXTRA_KILL, true))
@@ -1425,6 +1514,7 @@ class NimbusVpnService : VpnService() {
         b.putString(EXTRA_TRANSPORT, p.getString(EXTRA_TRANSPORT, "h3"))
         b.putBoolean("autoConnect", p.getBoolean("autoConnect", false))
         val env = (p.getString(EXTRA_ENV, "") ?: "").split("\u0001")
+            .map { unescapeEnvLine(it) }
             .filter { it.contains('=') }
         b.putStringArrayList(EXTRA_ENV, ArrayList(env))
         return b

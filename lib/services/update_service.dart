@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../app_info.dart';
 import '../models/engine_state.dart';
+import 'app_log.dart';
 import 'core_update.dart';
 
 /// Checks GitHub Releases internally to know when a new build exists,
@@ -132,7 +133,9 @@ class UpdateService {
           if (mres.statusCode == 200) {
             manifest = CoreUpdateManifest.tryParse(mres.body);
           }
-        } catch (_) {}
+        } catch (e) {
+          AppLog.report('update.manifest', e);
+        }
       }
       return UpdateInfo(
         current: current,
@@ -289,6 +292,37 @@ class UpdateService {
   }
 
   static bool isNewer(String latest, String current) => _isNewer(latest, current);
+
+  /// Semver ordering for two version strings (a leading `v` and build
+  /// metadata are ignored; a prerelease sorts before its release).
+  /// Negative when [a] is older than [b], positive when newer.
+  static int compareVersions(String a, String b) {
+    List<int> parts(String v) => v
+        .trim()
+        .replaceFirst(RegExp(r'^[vV]'), '')
+        .split('-')
+        .first
+        .split('+')
+        .first
+        .split(RegExp(r'[^0-9]+'))
+        .where((e) => e.isNotEmpty)
+        .map(int.parse)
+        .toList();
+    final pa = parts(a);
+    final pb = parts(b);
+    for (var i = 0; i < 3; i++) {
+      final x = i < pa.length ? pa[i] : 0;
+      final y = i < pb.length ? pb[i] : 0;
+      if (x != y) return x.compareTo(y);
+    }
+    final preA = isPrereleaseVersion(a);
+    final preB = isPrereleaseVersion(b);
+    if (preA != preB) return preA ? -1 : 1;
+    if (!preA) return 0;
+    String suffix(String v) =>
+        v.trim().replaceFirst(RegExp(r'^[vV]'), '').split('+').first;
+    return suffix(a).compareTo(suffix(b));
+  }
 
   /// True when [version] carries a semver prerelease suffix
   /// (`2.0.0-rc1`, `1.9.0-beta.2`). Build metadata (`+build`) is not

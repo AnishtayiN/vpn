@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../app_info.dart';
 import '../data/jalali.dart';
+import 'app_log.dart';
 
 /// Client for the VoidrauVPN license backend (Cloudflare Worker).
 ///
@@ -334,7 +335,9 @@ class LicenseService {
         try {
           await _deviceStorage.write(
               key: _licenseKeyStorageKey, value: legacy);
-        } catch (_) {}
+        } catch (e) {
+          AppLog.report('license.migrateKey', e.runtimeType);
+        }
         await prefs.remove(_prefKey);
       }
     }
@@ -343,7 +346,9 @@ class LicenseService {
       try {
         final v = await _deviceStorage.read(key: '$_verdictPrefix$name');
         if (v != null) return v;
-      } catch (_) {}
+      } catch (e) {
+        AppLog.report('license.readVerdict', e.runtimeType);
+      }
       // One-time migration from plaintext SharedPreferences.
       final legacy = legacyPref == _prefMaxUsers
           ? prefs.getInt(legacyPref)?.toString()
@@ -352,7 +357,9 @@ class LicenseService {
         try {
           await _deviceStorage.write(
               key: '$_verdictPrefix$name', value: legacy);
-        } catch (_) {}
+        } catch (e) {
+          AppLog.report('license.migrateVerdict', e.runtimeType);
+        }
         await prefs.remove(legacyPref);
       }
       return legacy;
@@ -384,11 +391,15 @@ class LicenseService {
     if (_key == null) {
       try {
         await _deviceStorage.delete(key: _licenseKeyStorageKey);
-      } catch (_) {}
+      } catch (e) {
+        AppLog.report('license.deleteKey', e.runtimeType);
+      }
     } else {
       try {
         await _deviceStorage.write(key: _licenseKeyStorageKey, value: _key!);
-      } catch (_) {}
+      } catch (e) {
+        AppLog.report('license.writeKey', e.runtimeType);
+      }
     }
     await prefs.remove(_prefKey);
     // Verdict fields go to secure storage only; any plaintext copies
@@ -418,7 +429,9 @@ class LicenseService {
         await _deviceStorage.write(
             key: _watermarkKey,
             value: _serverWatermark!.toIso8601String());
-      } catch (_) {}
+      } catch (e) {
+        AppLog.report('license.writeWatermark', e.runtimeType);
+      }
     }
   }
 

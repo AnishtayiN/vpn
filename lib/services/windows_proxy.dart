@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
+import 'app_log.dart';
+
 /// Snapshot of the current user's WinINET ("system proxy") settings —
 /// exactly what Settings → Network → Proxy shows: ProxyEnable (0/1),
 /// ProxyServer (host:port, or http=...;https=...) and ProxyOverride
@@ -289,7 +291,9 @@ class WindowsSystemProxy {
     if (path.isEmpty) return;
     try {
       await File(path).delete();
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('windows_proxy.deleteSnapshot', e);
+    }
   }
 
   /// Undoes this session's proxy changes on disconnect:
@@ -333,13 +337,60 @@ class WindowsSystemProxy {
 
   /// True when any entry of a (possibly `http=...;https=...`) proxy server
   /// string is exactly our own loopback listener.
+  ///
+  /// Host aliases are normalised (Phase 5.13): `localhost`, `[::1]`,
+  /// `0.0.0.0`, a scheme spelling (`http://127.0.0.1:1819`,
+  /// `socks5://localhost:1819`) and case/trailing-dot variants all name
+  /// the same listener a previous run may have left behind — missing one
+  /// meant the self-heal left the system proxy pointing at a dead port.
   static bool pointsAt(String? server, int port) {
-    for (final raw in (server ?? '').split(';')) {
+    for (final raw in (server ?? '').split(RegExp(r'[;\s]+'))) {
       var e = raw.trim();
       if (e.isEmpty) continue;
       final eq = e.indexOf('=');
-      if (eq > 0) e = e.substring(eq + 1); // strip a scheme= prefix
-      if (e == '127.0.0.1:$port') return true;
+      if (eq > 0 && !e.substring(0, eq).contains(':')) {
+        e = e.substring(eq + 1); // strip a scheme= prefix
+      }
+      final scheme = e.indexOf('://');
+      if (scheme > 0) e = e.substring(scheme + 3);
+      final at = e.lastIndexOf('@');
+      if (at >= 0) e = e.substring(at + 1); // userinfo, if any
+      final slash = e.indexOf('/');
+      if (slash >= 0) e = e.substring(0, slash);
+      String host;
+      String portText;
+      if (e.startsWith('[')) {
+        final close = e.indexOf(']');
+        if (close < 0 || close + 1 >= e.length || e[close + 1] != ':') {
+          continue;
+        }
+        host = e.substring(1, close);
+        portText = e.substring(close + 2);
+      } else {
+        final colon = e.lastIndexOf(':');
+        if (colon <= 0) continue;
+        host = e.substring(0, colon);
+        portText = e.substring(colon + 1);
+      }
+      if (int.tryParse(portText) != port) continue;
+      var h = host.trim().toLowerCase();
+      if (h.endsWith('.')) h = h.substring(0, h.length - 1);
+      if (h == '127.0.0.1' ||
+          h == 'localhost' ||
+          h == '::1' ||
+          h == '0.0.0.0' ||
+          h == '::') {
+        return true;
+      }
+      // 127.0.0.0/8 is all loopback, in any zero-padded spelling.
+      final octets = h.split('.');
+      if (octets.length == 4) {
+        final nums = [for (final o in octets) int.tryParse(o)];
+        if (nums.every((n) => n != null && n >= 0 && n <= 255) &&
+            nums.first == 127) {
+          return true;
+        }
+      }
     }
     return false;
   }

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import '../models/settings.dart';
+import 'app_log.dart';
 import 'chain_proxy.dart';
 import 'warp.dart';
 import 'windows_tun.dart';
@@ -118,7 +119,9 @@ class XrayEngine {
     if (!Platform.isWindows) return;
     try {
       await File(p.join(_windowsRuntimeDir, 'xray.json')).delete();
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('xray.deleteStaleConfig', e);
+    }
   }
 
   /// Starts Xray from a config built by [XrayConfigBuilder]. On Android,
@@ -231,7 +234,9 @@ class XrayEngine {
       }
       try {
         await File(_configPath).delete();
-      } catch (_) {}
+      } catch (e) {
+        AppLog.report('xray.deleteConfig', e);
+      }
       return;
     }
     if (!_running && !supported) return;

@@ -83,8 +83,10 @@ class SplitRules {
     if (v.isEmpty || !v.contains(':')) return v;
     // Anything already naming a rule the core knows is left untouched.
     final head = v.split(':').first.toLowerCase();
-    if (prefixes.any((p) => p.startsWith(head)) ||
-        bareKeywords.contains(head)) {
+    // Exact membership only (Phase 5.9): the loose prefix test also
+    // matched heads that merely *start* a known prefix (`c:` for
+    // `cidr:`), leaving a bare IPv6 tail unspelled for the core.
+    if (prefixes.contains('$head:')) {
       return v;
     }
     final isV6 = RegExp(r'^[0-9a-fA-F:]+(/[0-9]{1,3})?$').hasMatch(v) &&

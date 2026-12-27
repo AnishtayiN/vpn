@@ -40,7 +40,22 @@ class LanProxyServer {
 
     @Synchronized
     fun start(requestedPort: Int, upstreamHost: String, upstreamPort: Int): Boolean {
-        if (server != null) return true
+        if (server != null) {
+            // Already running with exactly this configuration: idempotent.
+            // A changed upstream (or listen port) must restart instead —
+            // returning true here used to keep relaying to the previous
+            // session's core port, which is dead or, worse, now owned by
+            // something else. requestedPort 0 means "any", so it never
+            // forces a restart by itself. stop() is @Synchronized too;
+            // the monitor is reentrant, and it drops existing clients,
+            // which is correct: their upstream is the stale one. Fresh
+            // credentials are generated below and re-emitted by the caller.
+            val sameUpstream = this.upstreamHost == upstreamHost &&
+                this.upstreamPort == upstreamPort
+            val samePort = requestedPort == 0 || requestedPort == port
+            if (sameUpstream && samePort) return true
+            stop()
+        }
         return try {
             val local = localAddress() ?: return false
             if (!local.isSiteLocalAddress) return false
@@ -122,8 +137,8 @@ class LanProxyServer {
             if (!greetUpstream(upstream)) return
             // Handshake timeouts must not govern the live relay: an idle but
             // legitimate connection (SSH, keep-alive-less app) would otherwise
-            // be killed after RELAY ms. A blocking read after the handshake
-            // stays blocking until the peer closes it.
+            // be killed by the handshake timeout. A blocking read after the
+            // handshake stays blocking until the peer closes it.
             client.soTimeout = 0
             upstream.soTimeout = 0
             val peer = upstream
@@ -214,7 +229,6 @@ class LanProxyServer {
     companion object {
         private const val TAG = "VoidrauLan"
         private const val MAX_CLIENTS = 24
-        private const val RELAY = 300_000
         private const val HANDSHAKE = 10_000
         private const val SOCKS: Byte = 0x05
         private const val AUTH_USER: Byte = 0x02

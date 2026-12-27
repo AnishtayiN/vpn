@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'app_log.dart';
 import 'remote_config.dart';
 
 /// SOCKS5 data-plane probes.
@@ -22,6 +23,30 @@ class SocksProbe {
     ['connectivitycheck.gstatic.com', '/generate_204'],
   ];
 
+  /// Time left of a probe's *total* budget (Phase 5.7): every stage —
+  /// connect, handshake, each read — draws from the same [timeout], so a
+  /// probe can no longer overshoot by a multiple of it. Throws when the
+  /// budget is spent.
+  static Duration _remaining(Stopwatch sw, Duration timeout) {
+    final left = timeout - sw.elapsed;
+    if (left <= Duration.zero) {
+      throw TimeoutException('probe budget of ${timeout.inMilliseconds}ms '
+          'exceeded');
+    }
+    return left;
+  }
+
+  /// True when a Cloudflare trace [body] carries both lines the exit
+  /// judgement needs, `ip=` and `loc=` (Phase 5.6). A body that is not a
+  /// trace at all is "complete" — the early-break rules for other probe
+  /// targets must not wait for lines that will never come.
+  static bool traceBodyComplete(String body) {
+    final map = parseTrace(body);
+    if (!map.containsKey('ip') && !map.containsKey('loc')) return true;
+    return (map['ip'] ?? '').trim().isNotEmpty &&
+        (map['loc'] ?? '').trim().isNotEmpty;
+  }
+
   /// Proves the tunnel can complete a real HTTP request through SOCKS.
   /// Returns the round-trip in ms for the first target that answers,
   /// or throws when every target failed.
@@ -32,6 +57,9 @@ class SocksProbe {
     Duration timeout = const Duration(seconds: 10),
   }) async {
     Object? lastError;
+    // Total budget across attempts and targets (Phase 5.7), not per try.
+    final sw = Stopwatch()..start();
+    final total = timeout * attempts;
     for (var attempt = 0; attempt < attempts; attempt++) {
       for (final target in _targets) {
         try {
@@ -40,7 +68,9 @@ class SocksProbe {
             target[1],
             host: host,
             port: port,
-            timeout: timeout,
+            timeout: _remaining(sw, total) < timeout
+                ? _remaining(sw, total)
+                : timeout,
           );
           return result.pingMs;
         } catch (e) {
@@ -99,12 +129,15 @@ class SocksProbe {
       (url: 'https://detectportal.firefox.com/success.txt', trace: false),
     ];
     Object? lastError;
+    final sw = Stopwatch()..start();
+    final total = timeout * attempts;
     for (var attempt = 0; attempt < attempts; attempt++) {
       for (final target in targets) {
         try {
+          final left = _remaining(sw, total);
           final r = await _directGetUri(
             Uri.parse(target.url),
-            timeout: timeout,
+            timeout: left < timeout ? left : timeout,
           );
           if (target.trace) {
             if (traceExit(r.body) == null) {
@@ -408,7 +441,9 @@ class SocksProbe {
           if (a.type == InternetAddressType.IPv6) return true;
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      AppLog.report('socks_probe.hasGlobalIpv6', e);
+    }
     return false;
   }
 
@@ -435,13 +470,16 @@ class SocksProbe {
     try {
       // Never inherit a proxy: the point is to test the adapter itself.
       client.findProxy = (_) => 'DIRECT';
-      final request = await client.getUrl(uri).timeout(timeout);
+      // One total budget for connect + headers + body (Phase 5.7).
+      final request =
+          await client.getUrl(uri).timeout(_remaining(sw, timeout));
       request.followRedirects = false;
-      final response = await request.close().timeout(timeout);
+      final response =
+          await request.close().timeout(_remaining(sw, timeout));
       final body = await response
           .transform(utf8.decoder)
           .join()
-          .timeout(timeout);
+          .timeout(_remaining(sw, timeout));
       sw.stop();
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw SocketException('HTTP ${response.statusCode} from $uri');
@@ -475,24 +513,38 @@ class SocksProbe {
   /// "is the VPN actually carrying my traffic?": when both report the same
   /// address, the traffic leaving the machine is the *line's*, not the exit's,
   /// and any "exit country" shown elsewhere is really the user's own.
-  static Future<({String ip, String country, int pingMs})> rawInfo() async {
+  static Future<({String ip, String country, int pingMs})> rawInfo({
+    Duration timeout = const Duration(seconds: 12),
+  }) async {
     Object? lastError;
+    ({String ip, String country, int pingMs})? partial;
+    final sw = Stopwatch()..start();
     // HTTPS IP-literal trace, direct (no SOCKS): a plain-HTTP answer on
     // the raw line can be forged by the ISP's transparent proxy, which
     // would fake the leak check's "raw" side (Phase 2.2).
     for (final url in defaultEgressProbeUrls) {
       try {
+        final left = _remaining(sw, timeout);
         final r = await _directGetUri(Uri.parse(url),
-            timeout: const Duration(seconds: 8));
+            timeout: left < const Duration(seconds: 8)
+                ? left
+                : const Duration(seconds: 8));
         final exit = traceExit(r.body);
         if (exit == null) {
           throw const SocketException('no address in the answer');
         }
-        return (ip: exit.ip, country: exit.country, pingMs: r.pingMs);
+        // Parse until both ip= and loc= are in hand (Phase 5.6): an
+        // answer with an address but no country is kept as a fallback
+        // while the remaining endpoints get their chance.
+        if (exit.country.isNotEmpty) {
+          return (ip: exit.ip, country: exit.country, pingMs: r.pingMs);
+        }
+        partial ??= (ip: exit.ip, country: exit.country, pingMs: r.pingMs);
       } catch (e) {
         lastError = e;
       }
     }
+    if (partial != null) return partial;
     throw SocketException('raw address lookup failed: $lastError');
   }
 
@@ -506,17 +558,24 @@ class SocksProbe {
   static Future<({String ip, String country, String colo, int pingMs})> exitInfo({
     String host = '127.0.0.1',
     int port = 1819,
+    Duration timeout = const Duration(seconds: 12),
   }) async {
     Object? lastError;
+    ({String ip, String country, String colo, int pingMs})? partial;
+    final sw = Stopwatch()..start();
     try {
       // TLS only (Phase 2.2): the exit country decides the exit filter,
-      // so a forgeable plain-HTTP answer must never supply it.
+      // so a forgeable plain-HTTP answer must never supply it. The trace
+      // gets most of the total budget; the geo fallback keeps the rest
+      // (Phase 5.7 — the two used to stack to 22 s).
+      final traceBudget =
+          Duration(milliseconds: timeout.inMilliseconds * 2 ~/ 3);
       final r = await httpsGet(
         'www.cloudflare.com',
         '/cdn-cgi/trace',
         host: host,
         port: port,
-        timeout: const Duration(seconds: 12),
+        timeout: traceBudget,
       );
       final map = parseTrace(r.body);
       final ip = (map['ip'] ?? '').trim();
@@ -530,15 +589,18 @@ class SocksProbe {
         );
       }
       if (ip.isNotEmpty || cc.isNotEmpty) {
-        // Partial answer: keep what we have and let the caller merge it.
-        return (
+        // Partial answer (Phase 5.6): keep it as a fallback, but let the
+        // geo lookup try to complete it instead of returning half an
+        // exit the filter then has to guess about.
+        partial = (
           ip: ip,
           country: cc,
           colo: (map['colo'] ?? '').trim(),
           pingMs: r.pingMs,
         );
+      } else {
+        lastError = const SocketException('empty trace');
       }
-      lastError = const SocketException('empty trace');
     } catch (e) {
       lastError = e;
     }
@@ -548,18 +610,24 @@ class SocksProbe {
         '/json/',
         host: host,
         port: port,
-        timeout: const Duration(seconds: 10),
+        timeout: _remaining(sw, timeout),
       );
       final json = jsonDecode(r.body) as Map<String, dynamic>;
-      return (
-        ip: '${json['ip'] ?? ''}'.trim(),
-        country: countryCode('${json['country_code'] ?? ''}'),
-        colo: '',
-        pingMs: r.pingMs,
-      );
+      final ip = '${json['ip'] ?? ''}'.trim();
+      final cc = countryCode('${json['country_code'] ?? ''}');
+      if (ip.isNotEmpty || cc.isNotEmpty) {
+        return (
+          ip: ip.isNotEmpty ? ip : (partial?.ip ?? ''),
+          country: cc.isNotEmpty ? cc : (partial?.country ?? ''),
+          colo: partial?.colo ?? '',
+          pingMs: r.pingMs,
+        );
+      }
+      lastError = const SocketException('empty geo answer');
     } catch (e) {
       lastError = e;
     }
+    if (partial != null) return partial;
     throw SocketException('exit lookup failed: $lastError');
   }
 
@@ -586,10 +654,11 @@ class SocksProbe {
     socket.setOption(SocketOption.tcpNoDelay, true);
     final stash = <int>[];
     final iter = StreamIterator<List<int>>(socket);
+    // [timeout] is the total budget for the whole probe (Phase 5.7).
 
     Future<Uint8List> readN(int n) async {
       while (stash.length < n) {
-        if (!await iter.moveNext().timeout(timeout)) {
+        if (!await iter.moveNext().timeout(_remaining(sw, timeout))) {
           throw const SocketException('SOCKS short read');
         }
         stash.addAll(iter.current);
@@ -602,7 +671,7 @@ class SocksProbe {
     try {
       // Greeting: version 5, one method, no-auth.
       socket.add(Uint8List.fromList([0x05, 0x01, 0x00]));
-      await socket.flush();
+      await socket.flush().timeout(_remaining(sw, timeout));
       final greet = await readN(2);
       if (greet[0] != 0x05 || greet[1] != 0x00) {
         throw const SocketException('SOCKS5 handshake failed');
@@ -613,7 +682,7 @@ class SocksProbe {
         ..add(target)
         ..add([0x00, 0x50]); // port 80, plain HTTP
       socket.add(req.toBytes());
-      await socket.flush();
+      await socket.flush().timeout(_remaining(sw, timeout));
       final reply = await readN(4);
       if (reply[1] != 0x00) {
         throw SocketException('SOCKS connect status ${reply[1]}');
@@ -630,11 +699,11 @@ class SocksProbe {
       socket.add(utf8.encode(
         'GET $path HTTP/1.0\r\nHost: $name\r\nUser-Agent: voidrau-probe\r\n\r\n',
       ));
-      await socket.flush();
+      await socket.flush().timeout(_remaining(sw, timeout));
       final chunks = BytesBuilder()..add(stash);
       stash.clear();
       var statusOk = false;
-      while (await iter.moveNext().timeout(timeout)) {
+      while (await iter.moveNext().timeout(_remaining(sw, timeout))) {
         chunks.add(iter.current);
         final text = utf8.decode(chunks.toBytes(), allowMalformed: true);
         final headEnd = text.indexOf('\r\n\r\n');
@@ -646,9 +715,11 @@ class SocksProbe {
           statusOk = isSuccessStatusLine(statusLine);
           final body = text.substring(headEnd + 4);
           if (statusOk &&
-              (body.isNotEmpty ||
-                  statusLine.contains(' 204') ||
-                  chunks.length > 8192)) {
+              (statusLine.contains(' 204') ||
+                  chunks.length > 8192 ||
+                  // A trace body is only done once ip= AND loc= arrived
+                  // (Phase 5.6); other bodies end at the first bytes.
+                  (body.isNotEmpty && traceBodyComplete(body)))) {
             break;
           }
           if (chunks.length > 16384) break;
@@ -694,9 +765,10 @@ class SocksProbe {
     socket.setOption(SocketOption.tcpNoDelay, true);
     final stash = <int>[];
     final iter = StreamIterator<List<int>>(socket);
+    // [timeout] is the total budget for the whole probe (Phase 5.7).
     Future<Uint8List> readN(int n) async {
       while (stash.length < n) {
-        if (!await iter.moveNext().timeout(timeout)) {
+        if (!await iter.moveNext().timeout(_remaining(sw, timeout))) {
           throw const SocketException('SOCKS short read');
         }
         stash.addAll(iter.current);
@@ -709,7 +781,7 @@ class SocksProbe {
     SecureSocket? secure;
     try {
       socket.add(Uint8List.fromList([0x05, 0x01, 0x00]));
-      await socket.flush();
+      await socket.flush().timeout(_remaining(sw, timeout));
       final greet = await readN(2);
       if (greet[0] != 0x05 || greet[1] != 0x00) {
         throw const SocketException('SOCKS5 handshake failed');
@@ -720,7 +792,7 @@ class SocksProbe {
         ..add(target)
         ..add([0x01, 0xbb]); // port 443
       socket.add(req.toBytes());
-      await socket.flush();
+      await socket.flush().timeout(_remaining(sw, timeout));
       final reply = await readN(4);
       if (reply[1] != 0x00) {
         throw SocketException('SOCKS connect status ${reply[1]}');
@@ -738,17 +810,24 @@ class SocksProbe {
       }
       await iter.cancel();
       secure = await SecureSocket.secure(socket, host: name)
-          .timeout(timeout);
+          .timeout(_remaining(sw, timeout));
       secure.write('GET $path HTTP/1.0\r\n'
           'Host: $name\r\nUser-Agent: voidrau-probe\r\n\r\n');
-      await secure.flush();
+      await secure.flush().timeout(_remaining(sw, timeout));
       final chunks = BytesBuilder();
-      await for (final data in secure.timeout(timeout)) {
+      await for (final data in secure.timeout(_remaining(sw, timeout))) {
+        // Stream.timeout is an idle timeout; the total budget is checked
+        // on every chunk so a slow drip cannot stretch the probe.
+        _remaining(sw, timeout);
         chunks.add(data);
         if (chunks.length > 16384) break;
         final text = utf8.decode(chunks.toBytes(), allowMalformed: true);
         final headEnd = text.indexOf('\r\n\r\n');
-        if (headEnd != -1 && text.length > headEnd + 4) break;
+        if (headEnd != -1 &&
+            text.length > headEnd + 4 &&
+            traceBodyComplete(text.substring(headEnd + 4))) {
+          break;
+        }
       }
       sw.stop();
       final text = utf8.decode(chunks.takeBytes(), allowMalformed: true);
@@ -777,15 +856,31 @@ class SocksProbe {
     Duration timeout = const Duration(seconds: 3),
   }) async {
     Socket? socket;
+    StreamIterator<List<int>>? iter;
+    final sw = Stopwatch()..start();
     try {
       socket = await Socket.connect(host, port, timeout: timeout);
       socket.add(Uint8List.fromList([0x05, 0x01, 0x00]));
-      await socket.flush();
-      final data = await socket.first.timeout(timeout);
-      return data.length >= 2 && data[0] == 0x05 && data[1] == 0x00;
+      await socket.flush().timeout(_remaining(sw, timeout));
+      // Accumulate the 2 greeting bytes (Phase 5.5): TCP may deliver
+      // them one per chunk, and reading only the first chunk reported a
+      // healthy listener as dead.
+      iter = StreamIterator<List<int>>(socket);
+      final data = <int>[];
+      while (data.length < 2) {
+        if (!await iter.moveNext().timeout(_remaining(sw, timeout))) {
+          return false;
+        }
+        data.addAll(iter.current);
+      }
+      return data[0] == 0x05 && data[1] == 0x00;
     } catch (_) {
+      // Expected outcome, not a swallowed bug: a refused/timed-out
+      // greeting *is* the measurement (false = not ready), and the hop
+      // poller calls this twice a second while a hop starts.
       return false;
     } finally {
+      await iter?.cancel();
       socket?.destroy();
     }
   }
