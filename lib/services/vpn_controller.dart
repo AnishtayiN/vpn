@@ -291,6 +291,13 @@ class VpnController extends ChangeNotifier {
 
   Timer? _updateTimer;
   Timer? _statsTimer;
+
+  /// Generation whose dashboard (stats poller + uptime clock) is running.
+  /// The dashboard starts when the *engine* reports connected — before the
+  /// exit probe decides acceptance — so rate/duration/totals are live while
+  /// the exit IP is still being detected (the v1.10.1 bug: a slow HTTPS geo
+  /// lookup through a Psiphon hop froze the whole card for ~25 s).
+  int _dashboardGen = -1;
   Timer? _clock;
   Timer? _watchdogTimer;
   // Set while the watchdog (not the user) re-enters reconnect(): the exit search
@@ -1375,15 +1382,26 @@ class VpnController extends ChangeNotifier {
       }
       if (_stale(gen)) return AttemptOutcome.failed;
       if (up) {
+        // Engine says connected (native already proved the data plane):
+        // start the dashboard now, not after exit acceptance.
+        _beginDashboard(gen);
         final exit = await _probeExit(gen);
         if (exit == null && CoreLaunch.isChainHop(settings)) {
-          // The tunnel is up but the hop never served a trace: the device
-          // path is the hop, so there is no exit to judge — and accepting
-          // an unknown exit here (the usual loop protection) would publish
-          // "connected" on a tunnel whose traffic still has nowhere to go.
-          // Fail the attempt with the hop named, instead of silently
-          // falling back to the WARP exit.
+          // The HTTPS geo lookup through the hop never answered. That alone
+          // must not kill a tunnel whose traffic demonstrably flows: the
+          // native side proved plain HTTP through this same hop listener
+          // before publishing "connected", and prove() re-checks it here.
+          // Accept with an unknown exit (matchesExitFilter's loop
+          // protection); the dashboard keeps retrying the exit lookup.
+          // Only when traffic itself cannot be proven is this the dead-hop
+          // case: fail with the hop named instead of silently falling back
+          // to the WARP exit.
+          if (await _hopTrafficProven()) {
+            _log('chain hop exit lookup failed but traffic proven; '
+                'accepting unknown exit');
+          } else {
           _log('chain hop did not serve an exit');
+          _stopDashboard();
           _setGen(gen, snapshot.copyWith(
             phase: EnginePhase.error,
             message: s.hopNotReady(
@@ -1395,6 +1413,7 @@ class VpnController extends ChangeNotifier {
           await engine.stop();
           _scheduleWatchdog();
           return AttemptOutcome.failed;
+          }
         }
         final cc = exit?.country ?? '';
         // Only a real peer address is worth remembering: the colo code from a
@@ -1447,6 +1466,7 @@ class VpnController extends ChangeNotifier {
           ));
           return AttemptOutcome.accepted;
         }
+        _stopDashboard();
         await engine.stop();
         _setGen(gen, snapshot.copyWith(
           phase: EnginePhase.scanning,
@@ -1501,9 +1521,9 @@ class VpnController extends ChangeNotifier {
       phase: EnginePhase.connected,
       protocol: snapshot.protocol.isEmpty ? proto.name : snapshot.protocol,
       message: snapshot.message.isEmpty ? s.active : snapshot.message,
-      connectedAt: DateTime.now(),
+      connectedAt: snapshot.connectedAt ?? DateTime.now(),
     ));
-    rate.reset();
+    _beginDashboard(gen);
     _log('exit accepted: ${snapshot.country.isEmpty ? '?' : snapshot.country} '
         '${snapshot.ip}');
     // One-time scan-mode step-down: ship with turbo, settle on balanced after
@@ -1516,14 +1536,56 @@ class VpnController extends ChangeNotifier {
         await prefs.setBool('scanTurboReverted', true);
       }
     }
-    _statsTimer?.cancel();
+  }
+
+  /// Starts (once per generation) the stats poller and uptime clock and
+  /// stamps [EngineSnapshot.connectedAt] if the engine-connected moment has
+  /// not been stamped yet. Called when the engine reports connected and
+  /// again at acceptance; the second call is a no-op so the rate meter is
+  /// never reset under a running tunnel.
+  void _beginDashboard(int gen) {
+    if (_dashboardGen == gen) return;
+    _dashboardGen = gen;
+    _lastHealthy = DateTime.now();
+    if (snapshot.connectedAt == null) {
+      _setGen(gen, snapshot.copyWith(connectedAt: DateTime.now()));
+    }
+    rate.reset();
     _startStats();
     _startUptimeClock();
   }
 
+  void _stopDashboard() {
+    _dashboardGen = -1;
+    _statsTimer?.cancel();
+    _clock?.cancel();
+  }
+
+  /// Pure decision for tests: a chain hop with no geo answer is acceptable
+  /// only when traffic through the hop itself is proven.
+  static bool chainExitAcceptable({
+    required bool exitKnown,
+    required bool trafficProven,
+  }) =>
+      exitKnown || trafficProven;
+
+  Future<bool> _hopTrafficProven() async {
+    try {
+      await SocksProbe.prove(
+        port: devicePort,
+        attempts: 1,
+        timeout: const Duration(seconds: 8),
+      );
+      return chainExitAcceptable(exitKnown: false, trafficProven: true);
+    } catch (_) {
+      return chainExitAcceptable(exitKnown: false, trafficProven: false);
+    }
+  }
+
   /// Fresh exit lookup straight through the device-traffic SOCKS listener.
-  /// The dashboard poller has not started yet at this point, so without this the
-  /// filter would judge the *previous* tunnel's country.
+  /// The dashboard poller may already be running (it starts when the engine
+  /// connects), but its exit refresh is periodic; without this fresh probe
+  /// the filter could judge the *previous* tunnel's country.
   ///
   /// The listener is the device port ([devicePort]): the hop's in chain mode,
   /// so the filter judges the hop's exit — the exit the user actually gets —
@@ -1548,7 +1610,14 @@ class VpnController extends ChangeNotifier {
         final left = deadline.difference(DateTime.now());
         if (left <= Duration.zero) break;
         final exit =
-            await SocksProbe.exitInfo(port: devicePort, timeout: left);
+            await SocksProbe.exitInfo(
+              port: devicePort,
+              // Cap each attempt: one slow HTTPS geo lookup through a hop
+              // used to eat the whole 25 s budget, so no retry ever ran.
+              timeout: left < const Duration(seconds: 8)
+                  ? left
+                  : const Duration(seconds: 8),
+            );
         final cc = SocksProbe.countryCode(exit.country);
         last = (
           ip: exit.ip,
@@ -1887,11 +1956,8 @@ class VpnController extends ChangeNotifier {
         message: s.active,
         connectedAt: DateTime.now(),
       ));
-      rate.reset();
+      _beginDashboard(gen);
       _log('xray connected: ${settings.xrayMode.name}');
-      _statsTimer?.cancel();
-      _startStats();
-      _startUptimeClock();
     } on StateError catch (e) {
       // Missing Worker / WARP account / bad config: an honest error, not a
       // spinner. The wizard is where it gets fixed.
@@ -1922,8 +1988,7 @@ class VpnController extends ChangeNotifier {
     _wantUp = false;
     _userDisconnect = true;
     _watchdogTimer?.cancel();
-    _statsTimer?.cancel();
-    _clock?.cancel();
+    _stopDashboard();
     rate.reset();
     _set(snapshot.copyWith(
         phase: EnginePhase.disconnecting, message: s.disconnecting));
@@ -1952,8 +2017,7 @@ class VpnController extends ChangeNotifier {
     _fallback = null;
     _pendingDial = null;
     lanEndpoint = lanUser = lanPass = null;
-    _statsTimer?.cancel();
-    _clock?.cancel();
+    _stopDashboard();
     rate.reset();
     _set(snapshot.copyWith(
         phase: EnginePhase.disconnecting, message: s.disconnecting));
@@ -2096,6 +2160,10 @@ class VpnController extends ChangeNotifier {
       if (inFlight || snapshot.phase != EnginePhase.connected) return;
       inFlight = true;
       tick++;
+      // Counters first: they are a cheap local read, and the prove/exit
+      // requests below can block for seconds through a hop — the meter
+      // must not wait behind them (v1.10.1 frozen totals).
+      await _readCounters();
       try {
         final ping = await SocksProbe.prove(
           port: devicePort,
@@ -2147,7 +2215,6 @@ class VpnController extends ChangeNotifier {
       } finally {
         inFlight = false;
       }
-      await _readCounters();
     });
   }
 

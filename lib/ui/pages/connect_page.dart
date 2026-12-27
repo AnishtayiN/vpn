@@ -774,18 +774,19 @@ class _HeroCard extends StatelessWidget {
                       child: _HeroStat(
                         icon: Icons.arrow_downward,
                         label: s.download,
-                        value: detecting
-                            ? '—'
-                            : '${_rateStatic(c.rate.downBytesPerSec)} · ${_fmtStatic(snap.downloadBytes)}',
+                        // Rate/totals/duration are live from the moment
+                        // the engine connects; only the exit identity
+                        // waits for detection.
+                        value:
+                            '${_rateStatic(c.rate.downBytesPerSec)} · ${_fmtStatic(snap.downloadBytes)}',
                       ),
                     ),
                     Expanded(
                       child: _HeroStat(
                         icon: Icons.arrow_upward,
                         label: s.upload,
-                        value: detecting
-                            ? '—'
-                            : '${_rateStatic(c.rate.upBytesPerSec)} · ${_fmtStatic(snap.uploadBytes)}',
+                        value:
+                            '${_rateStatic(c.rate.upBytesPerSec)} · ${_fmtStatic(snap.uploadBytes)}',
                       ),
                     ),
                     Expanded(
@@ -811,9 +812,8 @@ class _HeroCard extends StatelessWidget {
                 // The live rate graph: the same rolling history the Speed
                 // page draws, fed by the meter's own samples, so the home
                 // screen shows whether the tunnel is idle or saturated
-                // without a page change. Hidden while the exit is still
-                // being detected — there is no tunnel to graph yet.
-                if (!detecting) ...[
+                // without a page change.
+                ...[
                   const SizedBox(height: 10),
                   RateSparkline(
                     down: c.rate.downHistory,
