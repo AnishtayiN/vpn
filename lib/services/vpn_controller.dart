@@ -17,6 +17,7 @@ import 'core_errors.dart';
 import 'core_update.dart';
 import 'country_ping.dart';
 import 'license_service.dart';
+import 'log_buffer.dart';
 import 'exit_pin.dart';
 import 'ios_policy.dart';
 import 'platform_engine.dart';
@@ -133,7 +134,13 @@ class VpnController extends ChangeNotifier {
 
   String? _dismissedAnnouncement;
 
-  final logs = <LogLine>[];
+  final _logBuffer = LogBuffer();
+
+  /// Phase 7.6: log lines live in [LogBuffer]; only [logTick] listeners
+  /// (the diagnostics page) rebuild when a line lands — a log line must
+  /// not rebuild the theme, the drawer, or the hidden pages.
+  List<LogLine> get logs => _logBuffer.lines;
+  final logTick = ValueNotifier<int>(0);
   final apps = <Map<String, String>>[];
   bool busy = false;
   bool downloading = false;
@@ -2416,9 +2423,8 @@ class VpnController extends ChangeNotifier {
         uploadBytes: counters.upBytes,
       ));
     }
-    logs.add(LogLine(line));
-    if (logs.length > 800) logs.removeRange(0, logs.length - 800);
-    notifyListeners();
+    _logBuffer.add(line);
+    logTick.value++;
   }
 
   void _set(EngineSnapshot next) {
@@ -2444,8 +2450,8 @@ class VpnController extends ChangeNotifier {
   }
 
   void clearLogs() {
-    logs.clear();
-    notifyListeners();
+    _logBuffer.clear();
+    logTick.value++;
   }
 
   Future<void> recover() async {
@@ -2459,6 +2465,7 @@ class VpnController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     uptimeTick.dispose();
+    logTick.dispose();
     _events?.cancel();
     _winLogs?.cancel();
     _updateTimer?.cancel();
