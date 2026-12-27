@@ -590,9 +590,10 @@ class SocksProbe {
       return null;
     }
     if (decoded is! Map) return null;
+    final map = decoded;
     String pick(List<String> keys) {
       for (final k in keys) {
-        final v = decoded[k];
+        final v = map[k];
         if (v is String && v.trim().isNotEmpty) return v.trim();
       }
       return '';
