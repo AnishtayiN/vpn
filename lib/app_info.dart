@@ -13,7 +13,7 @@ class AppInfo {
 
   /// Injected by the release workflow (`--dart-define=VOIDRAU_VERSION=...`).
   static const version =
-      String.fromEnvironment('VOIDRAU_VERSION', defaultValue: '1.9.4');
+      String.fromEnvironment('VOIDRAU_VERSION', defaultValue: '1.10.0');
 
   /// Version of the bundled tunnel core. Resolved from the same dart-define
   /// the release workflow uses (`VOIDRAU_AETHER_VERSION`): 2.4.0 normally,

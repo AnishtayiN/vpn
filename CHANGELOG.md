@@ -1,10 +1,15 @@
 # CHANGELOG — VoidrauVPN
 
-## Unreleased
+## v1.10.0: امنیت و پایداری / Security & stability overhaul
 
-- Security hardening of the license backend and client, reliability and
-  crash fixes, UI/accessibility and architecture work (audit-fix phases
-  1–9). Final notes ship with the next release.
+- امنیت بک‌اند لایسنس و خود برنامه به‌طور کامل سفت شد؛ کیل‌سوییچ اندروید و
+  ویندوز واقعی شد و نشت IPv6 بسته شد.
+- کرش‌ها و گیرهای اتصال، مرگ کور، تنظیمات خراب و مشکلات اندروید ۱۵ درست شد.
+- رابط کاربری، سرعت، دسترسی‌پذیری و ترجمه‌ها بهتر شد؛ معماری داخلی مرتب شد
+  و پوشش تست‌ها به بیش از ۵۰۰ تست رسید.
+- Security hardening of the license backend and client; real Android/Windows
+  kill switch and IPv6 leak fix; reliability and crash fixes; UI,
+  accessibility, performance and architecture overhaul; 500+ automated tests.
 
 ## v1.5.3: نشست‌ها و پلن‌های چندکاربره
 
