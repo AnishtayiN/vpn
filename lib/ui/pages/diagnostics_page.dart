@@ -92,6 +92,11 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
         'Device MTU: ${c.settings.deviceMtu} | Core MTU: ${c.settings.coreMtuOverride}');
     buffer.writeln('Perf Profile: ${c.settings.perf.name}');
     buffer.writeln('SOCKS5: ${c.settings.socksBind}');
+    // Core 2.5.0 features; the Tor upstream is redacted (no password).
+    buffer.writeln('HandshakeVia: ${c.settings.handshakeVia.isEmpty ? 'off' : c.settings.handshakeVia} | '
+        'NAT64: ${c.settings.goolNat64} | Opener: ${c.settings.opener} | '
+        'SNI: ${c.settings.masqueSni.isEmpty ? 'auto' : c.settings.masqueSni.join(',')} | '
+        'TorUpstream: ${VpnSettings.redactedTorUpstream(c.settings.torUpstreamProxy).isEmpty ? 'off' : VpnSettings.redactedTorUpstream(c.settings.torUpstreamProxy)}');
     if (Platform.isWindows) {
       buffer.writeln('WinTUN Adapter: ${tun["adapter"] ?? "—"}');
       buffer.writeln('WinTUN Backend: ${tun["backend"] ?? "—"}');
@@ -259,6 +264,21 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
           _cell(s.ping, snap.pingMs == null ? '—' : '${snap.pingMs} ms'),
           _cell(s.location, snap.location.isEmpty ? '—' : snap.location),
           _cell(s.coreVersion, AppInfo.core),
+          _cell(
+            s.diagCoreFeatures,
+            [
+              if (c.settings.handshakeVia.isNotEmpty)
+                'handshake-via ${c.settings.handshakeVia}',
+              'nat64 ${c.settings.goolNat64}',
+              'opener ${c.settings.opener}',
+              if (c.settings.masqueSni.isNotEmpty)
+                'sni ${c.settings.masqueSni.join(',')}',
+              if (VpnSettings.redactedTorUpstream(
+                      c.settings.torUpstreamProxy)
+                  .isNotEmpty)
+                'tor-upstream ${VpnSettings.redactedTorUpstream(c.settings.torUpstreamProxy)}',
+            ].join(' · '),
+          ),
           _cell(s.httpProxy,
               c.settings.httpProxy ? c.settings.httpBind : s.off),
           _cell('SOCKS5', c.settings.socksBind),

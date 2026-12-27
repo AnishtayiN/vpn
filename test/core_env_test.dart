@@ -234,14 +234,14 @@ void main() {
     });
 
     test(
-        'standalone modes are verified on 2.4.0 and 2.3.0 (helpers staged)',
+        'standalone modes are verified on 2.5.0 and 2.3.0 (helpers staged)',
         () {
       // `flutter test` runs without --dart-define, so coreVersion is the
-      // 2.4.0 default here; the legacy build injects 2.3.0 and the same
+      // 2.5.0 default here; the legacy build injects v2.3.0 and the same
       // getter then returns true. Both cores ship Psiphon/Tor (release
       // notes, tarball pt/, binary strings, live --help) and fetch_cores.sh
       // stages the pt/ helpers for both, so neither build warns anymore.
-      expect(CoreLaunch.coreVersion, '2.4.0');
+      expect(CoreLaunch.coreVersion, '2.5.0');
       expect(CoreLaunch.standaloneHopVerified, isTrue);
     });
 

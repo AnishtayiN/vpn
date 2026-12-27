@@ -459,6 +459,11 @@ class VpnController extends ChangeNotifier {
     if (settings.xrayChainProxies.isNotEmpty) {
       unawaited(VpnSettings.migrateChainProxiesOnLoad(settings));
     }
+    // The Tor upstream password lives in secure storage; the blob only
+    // carries the redacted descriptor.
+    if (settings.torUpstreamProxy.isNotEmpty) {
+      unawaited(VpnSettings.hydrateTorUpstream(settings));
+    }
     if (Platform.isIOS) IosPolicy.normalize(settings);
     // Xray runs on Android and Windows; iOS has no Xray build, so a stale
     // xrayMode stored on another device must never survive there.
@@ -565,6 +570,13 @@ class VpnController extends ChangeNotifier {
     // settings blob is saved — the blob itself only ever holds the
     // non-secret descriptors (see ChainProxy.toJson). Removed proxies'
     // secrets are pruned at the same time.
+    final torUpstreamSaved = await VpnSettings.saveTorUpstream(settings);
+    if (!torUpstreamSaved) {
+      _log('persist aborted: secure storage refused the Tor upstream proxy');
+      toast = s.chainSecretSaveFailed;
+      notifyListeners();
+      return;
+    }
     final failedSecrets =
         await VpnSettings.saveChainSecrets(settings.xrayChainProxies);
     if (failedSecrets.isNotEmpty) {
@@ -1170,6 +1182,12 @@ class VpnController extends ChangeNotifier {
     if (gen != _generation) return;
     _wantUp = true;
     _userDisconnect = false;
+    // Aether 2.5.0 hard-fails on a wrong --bind; CoreLaunch sanitises
+    // before launch, and the user is told their port was replaced.
+    if (CoreLaunch.invalidBinds(settings).isNotEmpty) {
+      _log(s.errBindInvalid);
+      toast = s.errBindInvalid;
+    }
     _clearExitPrompt();
     if (!_watchdogResume) {
       _exitSearchSince = null;

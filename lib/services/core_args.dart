@@ -9,21 +9,26 @@ import 'split.dart';
 /// CLI flags; that is its documented configuration contract, and env-only
 /// keeps the Android and Windows launchers behaviourally identical.
 ///
-/// The list below tracks Aether 2.3.0 (legacy Android build) and 2.4.0
-/// (Android 10+ / Windows builds) (`aether --help`, `Docs/DOCS.en.md`):
-/// none of the environment names used here were renamed in 2.4.0 —
-/// AETHER_PSIPHON_BIND is already the 2.4.0 form, and no ENROLL_ADDRESS
-/// or API-fragment variable is used anywhere in this file.
+/// The list below tracks Aether 2.3.0 (legacy Android build) and 2.5.0
+/// (Android 10+ / Windows builds). Every name used here was verified
+/// against the pinned 2.5.0 binary itself — its `aether --help` env table
+/// and its strings — never guessed from the flag names: in particular
+/// `AETHER_HANDSHAKE_VIA` (`--handshake-via`), `AETHER_NAT64` (`--nat64`),
+/// `AETHER_OPENER` (`--opener`), `AETHER_MASQUE_SNI` (`--masque-sni`,
+/// comma list) and `AETHER_UPSTREAM` (`--upstream`, a proxy URL; tor
+/// takes a socks5 address only). `AETHER_INSECURE` exists in 2.5.0 and is
+/// deliberately NEVER set: Zero Trust sign-in and bridge downloads are
+/// certificate-checked now and stay that way. `AETHER_PROTOCOL` never
+/// carries `warp` — since 2.5.0 that token means WireGuard; the enum
+/// here sends masque/wg/gool/mim only (pinned by a unit test).
 ///
-/// That is a statement about the *names*. What the 2.4.0 binary *bundles*
-/// is now verified too, not assumed: the 2.4.0 release notes list
-/// psiphon-tunnel-core and lyrebird in every archive's LICENSES folder, the
-/// Android arm64 tarball ships `pt/psiphon-tunnel-core` and `pt/lyrebird`,
-/// the binary's own strings contain every `AETHER_PSIPHON*` / `AETHER_TOR*`
-/// name used here, and `aether --help` documents `--psiphon` /
-/// `--psiphon-reverse` / `--psiphon-only` and `--tor` / `--tor-reverse` /
-/// `--tor-only` with `AETHER_PSIPHON` / `AETHER_TOR` taking exactly
-/// `chain` / `reverse` / `only` — the tokens [_chainToken] sends.
+/// That is a statement about the *names*. What the 2.5.0 binary *bundles*
+/// is verified too, not assumed: the Android arm64 and Windows archives
+/// still ship `pt/psiphon-tunnel-core(.exe)` and `pt/lyrebird(.exe)`
+/// (hash-checked against the official SHA256SUMS.txt), and the launchers
+/// point at them explicitly (`AETHER_PSIPHON_BIN` / `AETHER_TOR_PT`) —
+/// 2.5.0 no longer loads psiphon-tunnel-core from the current folder, so
+/// no path here may rely on the working directory.
 ///
 /// The one thing the names cannot do on their own is conjure the helper
 /// binaries: Psiphon needs `psiphon-tunnel-core` and Tor's bridges need
@@ -37,9 +42,66 @@ import 'split.dart';
 /// performance profile, the Psiphon/Tor chains and the routing rules.
 class CoreLaunch {
   /// Injected by the release workflow (`--dart-define=VOIDRAU_AETHER_VERSION=...`):
-  /// v2.3.0 for the legacy Android build, v2.4.0 otherwise.
+  /// v2.3.0 for the legacy Android build, v2.5.0 otherwise. The workflow
+  /// passes the tag form (`v2.5.0`); parsers here strip the leading `v`.
   static const coreVersion =
-      String.fromEnvironment('VOIDRAU_AETHER_VERSION', defaultValue: '2.4.0');
+      String.fromEnvironment('VOIDRAU_AETHER_VERSION', defaultValue: '2.5.0');
+
+  /// True when [version] (`2.5.0` or `v2.5.0`) is at least
+  /// [major].[minor]. Unparseable versions are NOT at least anything —
+  /// fail closed.
+  static bool coreAtLeast(String version, int major, int minor) {
+    final m = RegExp(r'^v?(\d+)\.(\d+)').firstMatch(version.trim());
+    if (m == null) return false;
+    final a = int.parse(m.group(1)!), b = int.parse(m.group(2)!);
+    return a > major || (a == major && b >= minor);
+  }
+
+  /// A listen address the 2.5.0 core will accept, or null. Since 2.5.0 a
+  /// wrong `--bind` is a hard error (it was tolerated before), so every
+  /// bind this file emits is validated first: IPv4, bracketed IPv6 or a
+  /// hostname, plus a port in 1–65535.
+  static String? validBind(String raw) {
+    final v = raw.trim();
+    final m = RegExp(r'^(\[[0-9a-fA-F:]+\]|[^:\s]+):(\d{1,5})$')
+        .firstMatch(v);
+    if (m == null) return null;
+    final host = m.group(1)!;
+    final port = int.parse(m.group(2)!);
+    if (port < 1 || port > 65535) return null;
+    if (!host.startsWith('[')) {
+      final ipv4 = RegExp(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$')
+          .firstMatch(host);
+      if (ipv4 != null) {
+        for (var i = 1; i <= 4; i++) {
+          if (int.parse(ipv4.group(i)!) > 255) return null;
+        }
+      } else if (!RegExp(
+              r'^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*$')
+          .hasMatch(host)) {
+        return null;
+      }
+    }
+    return v;
+  }
+
+  /// [raw] when it is a bind the core accepts, else [fallback] — a bad
+  /// persisted port must degrade to the default listener, never kill the
+  /// core at startup with an opaque bind error.
+  static String sanitizeBind(String raw,
+          {String fallback = '127.0.0.1:1819'}) =>
+      validBind(raw) ?? fallback;
+
+  /// The bind values in [settings] that will be replaced by a safe
+  /// default at launch (empty when all are well-formed), so the caller
+  /// can warn the user in their language instead of failing silently.
+  static List<String> invalidBinds(VpnSettings settings) {
+    final out = <String>[];
+    for (final b in [settings.socksBind, settings.httpBind]) {
+      if (validBind(b) == null) out.add(b);
+    }
+    return out;
+  }
 
   /// Obfuscation profile given to the core. The core accepts
   /// off|light|balanced|aggressive (plus aliases like gfw/firewall); anything
@@ -163,14 +225,14 @@ class CoreLaunch {
 
   /// Whether the standalone Psiphon-only / Tor-only modes are verified to
   /// exist in the bundled core *and* to have their helper binaries staged
-  /// beside it. Both Aether 2.3.0 and 2.4.0 ship Psiphon (pt/
+  /// beside it. Aether 2.3.0, 2.4.0 and 2.5.0 all ship Psiphon (pt/
   /// psiphon-tunnel-core) and Tor (arti + pt/lyrebird) — verified from the
-  /// 2.4.0 release notes, the tarball contents, the binary's own strings
-  /// and a live `aether --help` run — and `fetch_cores.sh` stages those
-  /// helpers for both builds. An unknown future core version stays
-  /// unverified until the same check is done for it.
-  static bool get standaloneHopVerified =>
-      coreVersion.startsWith('2.3.') || coreVersion.startsWith('2.4.');
+  /// release archives and a live `aether --help` run — and
+  /// `fetch_cores.sh` stages those helpers for both builds. A minimum-
+  /// version comparison (not a prefix whitelist) so a future core does
+  /// not silently lose Psiphon/Tor; the tag form `v2.5.0` the release
+  /// workflow injects parses too — the old prefix check rejected it.
+  static bool get standaloneHopVerified => coreAtLeast(coreVersion, 2, 3);
 
   /// Core token for the effective hop: `chain` / `reverse` for a second hop,
   /// `only` for a standalone mode (which wins over any second hop), null
@@ -217,9 +279,13 @@ class CoreLaunch {
     bool? windowsMode,
   }) {
     final proto = _effective(settings, override);
-    final bind = settings.lanShare && Platform.isWindows
+    // 2.5.0: a wrong --bind is a hard error. Validate before launch and
+    // fall back to the default listener (the controller warns the user
+    // via invalidBinds); LAN-share 0.0.0.0 is well-formed and preserved
+    // (and UDP over it is fixed upstream, #161).
+    final bind = sanitizeBind(settings.lanShare && Platform.isWindows
         ? '0.0.0.0:${settings.socksPort}'
-        : settings.socksBind;
+        : settings.socksBind);
     final env = <String, String>{
       'AETHER_PROTOCOL': proto.name,
       'AETHER_SCAN': settings.scan.name,
@@ -276,8 +342,54 @@ class CoreLaunch {
     }
 
     // ── censorship workarounds ────────────────────────────────────────────
-    if (!settings.quicV2) env['AETHER_QUIC_V2'] = '0';
+    // 2.5.0 opener: a non-auto choice governs the packet ahead of the h3
+    // handshake (STUN / QUIC v2 / nothing), so the older QUIC_V2 toggle
+    // is not sent alongside it — two switches for one packet would fight.
+    final opener = VpnSettings.normalizeOpener(settings.opener);
+    final masqueOuter = _masqueFamily(proto) || proto == Protocol.gool;
+    if (opener != 'auto' && masqueOuter) {
+      env['AETHER_OPENER'] = opener;
+    } else if (!settings.quicV2) {
+      env['AETHER_QUIC_V2'] = '0';
+    }
     if (settings.ech) env['AETHER_ECH'] = 'auto';
+    // 2.5.0 multi-SNI: comma list, validated hostnames only. Empty keeps
+    // the upstream auto list.
+    final sni = VpnSettings.normalizeSniList(settings.masqueSni);
+    if (sni.isNotEmpty && masqueOuter) {
+      env['AETHER_MASQUE_SNI'] = sni.join(',');
+    }
+    // 2.5.0 handshake-via (h3 only, not with IPv6): Psiphon in the picked
+    // region makes only the handshake, then traffic moves to this line.
+    // Suppressed when a hop already carries the tunnel (reverse /
+    // standalone) — stacking two Psiphon carriers is not a thing the
+    // core documents. Smart Connect enables it only on its last rung
+    // (see smartVariant); a fixed protocol sends it as chosen.
+    final handshakeVia = settings.handshakeVia;
+    final handshakeActive = handshakeVia.isNotEmpty &&
+        masqueOuter &&
+        settings.transport == MasqueTransport.h3 &&
+        settings.ipVersion != IpVersion.v6 &&
+        !isStandalone(settings) &&
+        !isReverseHop(settings);
+    if (handshakeActive) env['AETHER_HANDSHAKE_VIA'] = handshakeVia;
+    // 2.5.0 gool NAT64. `auto` is the upstream default (it already picks
+    // a NAT64 the exit rule accepts), so only an explicit pick is sent.
+    // An explicit country that the user's exit allow-list would refuse
+    // is dropped — the exit rule wins. With handshake-via the core dials
+    // gool directly, so NAT64 is not sent either.
+    if (proto == Protocol.gool && !handshakeActive) {
+      final nat64 = VpnSettings.normalizeNat64(settings.goolNat64);
+      if (nat64 != 'auto') {
+        final loc = exitLoc(settings);
+        final allow = (loc != null && !loc.startsWith('!'))
+            ? loc.split(',')
+            : null;
+        if (nat64 == 'off' || allow == null || allow.contains(nat64)) {
+          env['AETHER_NAT64'] = nat64;
+        }
+      }
+    }
 
     // ── exit country, enforced by the core ────────────────────────────────
     final loc = exitLoc(settings);
@@ -294,14 +406,18 @@ class CoreLaunch {
     if (block.isNotEmpty) env['AETHER_ROUTE_BLOCK'] = block.join(',');
 
     // ── extra listener for apps that cannot speak SOCKS5 ──────────────────
-    if (settings.httpProxy) env['AETHER_HTTP_PROXY'] = settings.httpBind;
+    if (settings.httpProxy) {
+      env['AETHER_HTTP_PROXY'] =
+          sanitizeBind(settings.httpBind, fallback: '127.0.0.1:1820');
+    }
 
     // ── second hop: Psiphon / Tor inside the core ─────────────────────────
     final hop = _chainToken(settings);
     if (hop != null) {
       // Both chains serve their own proxy on the same default port; pin it two
       // above ours so it can never collide with the extra HTTP listener.
-      final chainBind = '127.0.0.1:${settings.hopPort}';
+      final chainBind =
+          sanitizeBind('127.0.0.1:${settings.hopPort}', fallback: '127.0.0.1:1821');
       if (isPsiphon(settings)) {
         env['AETHER_PSIPHON'] = hop;
         env['AETHER_PSIPHON_BIND'] = chainBind;
@@ -311,7 +427,9 @@ class CoreLaunch {
         if (settings.hopHttp) {
           // The hop's own HTTP listener would collide with the tunnel's, so a
           // dedicated port is reserved for it.
-          env['AETHER_PSIPHON_HTTP'] = '127.0.0.1:${settings.hopHttpPort}';
+          env['AETHER_PSIPHON_HTTP'] = sanitizeBind(
+              '127.0.0.1:${settings.hopHttpPort}',
+              fallback: '127.0.0.1:1822');
         }
       } else {
         env['AETHER_TOR'] = hop;
@@ -319,7 +437,21 @@ class CoreLaunch {
         final country = settings.torCountry.trim().toLowerCase();
         if (country.isNotEmpty) env['AETHER_TOR_COUNTRY'] = country;
         if (settings.hopHttp) {
-          env['AETHER_TOR_HTTP'] = '127.0.0.1:${settings.hopHttpPort}';
+          env['AETHER_TOR_HTTP'] = sanitizeBind(
+              '127.0.0.1:${settings.hopHttpPort}',
+              fallback: '127.0.0.1:1822');
+        }
+        // 2.5.0 (#164): Tor through a local password-authenticated proxy.
+        // Only when no tunnel carries Tor (Tor-only / Tor reverse) — in
+        // chain mode AETHER_UPSTREAM would also reroute the tunnel's own
+        // dial-out, which is not what this setting promises. The URL may
+        // carry a password: it goes to the core env and nowhere else
+        // (never logged; diagnostics show the redacted form). Since
+        // 2.5.0 a dead upstream fails closed instead of falling back to
+        // direct — surfaced to the user, never silently bypassed.
+        if ((isStandalone(settings) || isReverseHop(settings)) &&
+            VpnSettings.validTorUpstream(settings.torUpstreamProxy)) {
+          env['AETHER_UPSTREAM'] = settings.torUpstreamProxy.trim();
         }
       }
       // Tor keeps its directory cache (and its pluggable transports) beside the
@@ -441,7 +573,15 @@ class CoreLaunch {
     if (isReverseHop(base) && masque) {
       variant.transport = MasqueTransport.h2;
     }
+    // Handshake-via is Smart Connect's last resort: suppressed on every
+    // rung except the final one of the pass, where it runs over h3 (the
+    // only carrier it supports) after the carrier/SNI flips have failed.
     if (base.protocol == Protocol.smart && ladder.length > 1) {
+      if (index % ladder.length != ladder.length - 1) {
+        variant.handshakeVia = '';
+      } else if (variant.handshakeVia.isNotEmpty) {
+        variant.transport = MasqueTransport.h3;
+      }
       // The second rung of every pass carries the hidden handshake: it is the
       // rung that runs after the plain QUIC attempt has already failed.
       if (index % ladder.length == 1) {
@@ -455,7 +595,10 @@ class CoreLaunch {
       // that keeps landing the tunnel in a country the user filtered out gets a
       // different gateway pool to choose from. Only the MASQUE family has a
       // carrier to flip; WireGuard does not.
-      if (masque && index >= ladder.length && index.isOdd) {
+      if (masque &&
+          index >= ladder.length &&
+          index.isOdd &&
+          variant.handshakeVia.isEmpty) {
         variant.transport = variant.transport == MasqueTransport.h3
             ? MasqueTransport.h2
             : MasqueTransport.h3;

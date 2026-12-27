@@ -496,6 +496,46 @@ class S {
   String get hopHttpHelp => isFa
       ? 'پروکسی HTTP این پرش روی یک پورت جدا باز می‌شود تا برنامه‌هایی که SOCKS5 نمی‌فهمند هم از آن استفاده کنند.'
       : 'The hop also opens an HTTP proxy on its own port, for apps that cannot speak SOCKS5.';
+  String get handshakeVia =>
+      isFa ? 'دست‌دهی از راه Psiphon' : 'Handshake via Psiphon';
+  String get handshakeViaHelp => isFa
+      ? 'فقط دست‌دهی HTTP/3 از داخل Psiphon کشور انتخابی انجام می‌شود و بعد اتصال روی خط خودت می‌آید؛ برخلاف مسیر دوم، ترافیک از Psiphon رد نمی‌شود. در اتصال هوشمند آخرین تلاش است.'
+      : 'Only the HTTP/3 handshake goes through Psiphon in the picked country, then the connection moves to your own line. Unlike a second hop, no traffic rides Psiphon. In Smart Connect it is the last attempt.';
+  String get goolNat64 => isFa ? 'NAT64 برای gool' : 'gool NAT64';
+  String get goolNat64Help => isFa
+      ? 'خروجی gool از NAT64 عمومی (هلند/بریتانیا/فنلاند/آمریکا) رد می‌شود؛ خودکار یعنی هسته یکی را که با قانون کشور خروجی جور است انتخاب می‌کند. خاموش یعنی اتصال مستقیم.'
+      : 'gool exits through a public NAT64 (NL/GB/FI/US); Auto lets the core pick one your exit-country rule accepts. Off dials directly.';
+  String get nat64Auto => isFa ? 'خودکار' : 'Auto';
+  String get opener => isFa ? 'بازکنندهٔ HTTP/3' : 'HTTP/3 opener';
+  String get openerHelp => isFa
+      ? 'چیزی که پیش از دست‌دهی HTTP/3 فرستاده می‌شود تا فیلتر جریان را مثل تماس ببیند: خودکار (STUN + QUIC v2)، فقط STUN، فقط QUIC v2، یا هیچ‌کدام.'
+      : 'What goes ahead of the HTTP/3 handshake so filters see a call-like flow: Auto (STUN + QUIC v2), STUN only, QUIC v2 only, or nothing.';
+  String get openerAuto => isFa ? 'خودکار' : 'Auto';
+  String get openerStun => 'STUN';
+  String get openerQuicV2 => 'QUIC v2';
+  String get masqueSni => isFa ? 'نام‌های SNI برای MASQUE' : 'MASQUE SNI names';
+  String get masqueSniHelp => isFa
+      ? 'نام‌های سرور در دست‌دهی MASQUE، با کاما جدا کن (مثل www.cloudflare.com). خالی یعنی فهرست خودکار هسته.'
+      : 'Server names for the MASQUE handshake, comma-separated (e.g. www.cloudflare.com). Empty keeps the core auto list.';
+  String get torUpstream => isFa
+      ? 'پروکسی محلی برای Tor (با رمز)'
+      : 'Local proxy for Tor (with password)';
+  String get torUpstreamHelp => isFa
+      ? 'در حالت «فقط Tor» یا Tor معکوس، Tor از این پروکسی SOCKS5 محلی وصل می‌شود: socks5://user:pass@127.0.0.1:1080 — رمز در فضای امن نگه داشته می‌شود و در گزارش‌ها نمی‌آید. اگر پروکسی بیفتد، اتصال قطع می‌شود و مستقیم نمی‌رود.'
+      : 'In Tor-only / Tor reverse, Tor dials through this local SOCKS5 proxy: socks5://user:pass@127.0.0.1:1080 — the password stays in secure storage and never appears in logs. If the proxy dies the connection fails; it never falls back to direct.';
+  String get errBindInvalid => isFa
+      ? 'آدرس گوش‌دادن هسته نامعتبر بود و با پیش‌فرض 127.0.0.1:1819 جایگزین شد. پورت SOCKS را در تنظیمات بررسی کنید.'
+      : 'The core listen address was invalid and was replaced with the default 127.0.0.1:1819. Check the SOCKS port in settings.';
+  String get errBindInUse => isFa
+      ? 'برنامهٔ دیگری روی این پورت گوش می‌دهد؛ آن را ببندید یا پورت SOCKS را عوض کنید.'
+      : 'Another program is already listening on this port; stop it or choose another SOCKS port.';
+  String get errCertCaptive => isFa
+      ? 'گواهی شبکه تأیید نشد — شاید این شبکه اول ورود می‌خواهد (پورتال ورود هتل/فرودگاه). اول در مرورگر وارد شوید، بعد وصل شوید.'
+      : 'The network certificate could not be verified — this network may require a login first (captive portal). Sign in in the browser, then connect.';
+  String get errUpstreamDown => isFa
+      ? 'پروکسی محلی Tor در دسترس نیست؛ اتصال برای امنیت مستقیم نرفت. پروکسی را بررسی کنید یا این گزینه را خاموش کنید.'
+      : 'The local Tor proxy is unavailable; for safety the connection did not fall back to direct. Check the proxy or turn this option off.';
+  String get diagCoreFeatures => isFa ? 'قابلیت‌های هسته' : 'Core features';
   String get torCountry => isFa ? 'کشور برای دریافت بریج' : 'Bridgedb country';
   String get torCountryHelp => isFa
       ? 'مثل ir — بریج‌های مناسب همان کشور'

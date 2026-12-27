@@ -71,9 +71,10 @@ enum PerfProfile {
 
 /// A second hop that carries the tunnel itself.
 ///
-/// Aether 2.3.0 and 2.4.0 both ship Psiphon and Tor inside the core, with
-/// their helper binaries (`pt/psiphon-tunnel-core`, `pt/lyrebird`) staged
-/// beside it by `scripts/fetch_cores.sh` — verified from the 2.4.0 release
+/// Aether 2.3.0 (legacy), 2.4.0 and 2.5.0 all ship Psiphon and Tor inside
+/// the core, with their helper binaries (`pt/psiphon-tunnel-core`,
+/// `pt/lyrebird`) staged beside it by `scripts/fetch_cores.sh` — verified
+/// from the 2.5.0 release
 /// notes, the tarball contents, the binary's own strings and a live
 /// `aether --help` run (see `CoreLaunch.standaloneHopVerified`). In a
 /// country where WARP endpoints answer but the handshake is being probed,
@@ -332,6 +333,11 @@ class VpnSettings {
     this.perfTxKb = 0,
     this.quicV2 = true,
     this.ech = false,
+    String handshakeVia = '',
+    this.goolNat64 = 'auto',
+    this.opener = 'auto',
+    List<String> masqueSni = const [],
+    this.torUpstreamProxy = '',
     this.secondHop = SecondHop.off,
     this.standaloneMode = StandaloneMode.standard,
     this.psiphonCdn = false,
@@ -370,7 +376,9 @@ class VpnSettings {
     this.xrayChainProxies = const [],
     this.xrayChainExitId = '',
   })  : _psiphonRegion = regionCode(psiphonRegion),
-        _torExitCountry = regionCode(torExitCountry);
+        _torExitCountry = regionCode(torExitCountry),
+        _handshakeVia = regionCode(handshakeVia),
+        _masqueSni = normalizeSniList(masqueSni);
 
   ConnectionMode mode;
   Protocol protocol;
@@ -453,6 +461,87 @@ class VpnSettings {
   /// Fetch an Encrypted Client Hello config and hide the SNI (`AETHER_ECH`).
   bool ech;
 
+  /// Aether 2.5.0 `--handshake-via` (`AETHER_HANDSHAKE_VIA`): a 2-letter
+  /// region (e.g. `DE`) starts Psiphon there, makes only the HTTP/3
+  /// handshake through it, then moves the connection to this line — the
+  /// exit stays where the helper is. Unlike a second hop it carries no
+  /// traffic after the handshake. `''` = off (default). h3 only; the
+  /// core refuses it with h2/IPv6, so emission is gated in CoreLaunch.
+  String _handshakeVia = '';
+  String get handshakeVia => _handshakeVia;
+  set handshakeVia(String v) => _handshakeVia = regionCode(v);
+
+  /// Aether 2.5.0 gool NAT64 (`AETHER_NAT64`): `auto` (upstream default —
+  /// a public NAT64 in NL/GB/FI/US that the exit rule accepts), one of
+  /// `NL`/`GB`/`FI`/`US`, or `off` (dial the gool hop directly).
+  String goolNat64;
+
+  /// One of auto/NL/GB/FI/US/off; anything else collapses to `auto`.
+  static String normalizeNat64(Object? v) =>
+      const {'auto', 'NL', 'GB', 'FI', 'US', 'off'}.contains(v)
+          ? v as String
+          : 'auto';
+
+  /// Aether 2.5.0 h3 opener (`AETHER_OPENER`): what goes ahead of every
+  /// HTTP/3 handshake — `auto` (upstream default: STUN + QUIC v2),
+  /// `stun`, `quic-v2`, or `off`. A non-auto opener governs the opening
+  /// packet, so `AETHER_QUIC_V2` is not sent alongside it.
+  String opener;
+
+  /// One of auto/stun/quic-v2/off; anything else collapses to `auto`.
+  static String normalizeOpener(Object? v) =>
+      const {'auto', 'stun', 'quic-v2', 'off'}.contains(v)
+          ? v as String
+          : 'auto';
+
+  /// Aether 2.5.0 MASQUE SNI list (`AETHER_MASQUE_SNI`, comma-separated):
+  /// server names the MASQUE ClientHello may carry. Empty = upstream
+  /// `auto` list (default). Entries are validated hostnames only.
+  List<String> _masqueSni = const [];
+  List<String> get masqueSni => _masqueSni;
+  set masqueSni(List<String> v) => _masqueSni = normalizeSniList(v);
+
+  /// Validated SNI hostnames: lower-case, de-duplicated, at most 8.
+  /// Anything with commas/spaces/junk is dropped, never passed through.
+  static List<String> normalizeSniList(Object? raw) {
+    if (raw is! List) return const [];
+    final host = RegExp(
+        r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$');
+    final out = <String>[];
+    for (final e in raw) {
+      final v = '$e'.trim().toLowerCase();
+      if (host.hasMatch(v) && !out.contains(v)) out.add(v);
+      if (out.length >= 8) break;
+    }
+    return out;
+  }
+
+  /// Aether 2.5.0 (#164): a local SOCKS5 proxy Tor dials through when no
+  /// tunnel carries it (Tor-only / Tor reverse), as
+  /// `socks5://[user:pass@]host:port` (`AETHER_UPSTREAM`; tor takes a
+  /// socks5 address only). The full URL — password included — lives in
+  /// secure storage (see [saveTorUpstream]); the settings JSON only ever
+  /// holds [redactedTorUpstream]. `''` = off (default).
+  String torUpstreamProxy;
+
+  /// True when [v] is a usable `socks5://[user:pass@]host:port` URL.
+  static bool validTorUpstream(String v) {
+    final uri = Uri.tryParse(v.trim());
+    if (uri == null || uri.scheme != 'socks5') return false;
+    if (uri.host.isEmpty || uri.port < 1 || uri.port > 65535) return false;
+    if (uri.path.isNotEmpty && uri.path != '/') return false;
+    return true;
+  }
+
+  /// [v] without its credentials, safe for the settings JSON, the UI and
+  /// diagnostics: `socks5://host:port`. Invalid input collapses to `''`.
+  static String redactedTorUpstream(String v) {
+    if (!validTorUpstream(v)) return '';
+    final uri = Uri.parse(v.trim());
+    final host = uri.host.contains(':') ? '[${uri.host}]' : uri.host;
+    return 'socks5://$host:${uri.port}';
+  }
+
   /// Second hop carrying the tunnel (Psiphon / Tor), see [SecondHop].
   SecondHop secondHop;
 
@@ -463,7 +552,7 @@ class VpnSettings {
 
   /// True when the connection is a standalone Psiphon-only or Tor-only mode
   /// (plain Psiphon/Tor on the proxy port, no WARP) rather than a protocol
-  /// with a second hop. See [SecondHop] for the 2.4.0 verification caveat.
+  /// with a second hop. See [SecondHop] for the helper verification caveat.
   bool get isStandaloneHop => standaloneMode != StandaloneMode.standard;
 
   /// True when a second hop carries the tunnel.
@@ -833,6 +922,38 @@ class VpnSettings {
     return changed;
   }
 
+  static const _torUpstreamKey = 'torupstream.proxy';
+
+  /// Writes the credentialed Tor upstream URL to secure storage (or
+  /// deletes it when cleared). Returns false when the secret could not
+  /// be stored — the caller must then not save the redacted blob, or the
+  /// password would be silently dropped. Never logs the URL.
+  static Future<bool> saveTorUpstream(VpnSettings settings) async {
+    final v = settings.torUpstreamProxy.trim();
+    try {
+      if (v.isEmpty || !validTorUpstream(v)) {
+        await _chainStorage.delete(key: _torUpstreamKey);
+      } else {
+        await _chainStorage.write(key: _torUpstreamKey, value: v);
+      }
+      return true;
+    } catch (e) {
+      AppLog.report('settings.saveTorUpstream', e.runtimeType);
+      return false;
+    }
+  }
+
+  /// Restores the credentialed Tor upstream URL from secure storage at
+  /// boot (the settings blob only carries the redacted descriptor).
+  static Future<void> hydrateTorUpstream(VpnSettings settings) async {
+    try {
+      final v = await _chainStorage.read(key: _torUpstreamKey);
+      if (v != null && validTorUpstream(v)) settings.torUpstreamProxy = v;
+    } catch (e) {
+      AppLog.report('settings.hydrateTorUpstream', e.runtimeType);
+    }
+  }
+
   /// Load migration for chain proxies (finding 8), run once from
   /// `VpnController.boot()` — never from [fromJson], which must stay a
   /// pure parse (Phase 5.4): an old blob's raw links are moved into secure
@@ -1015,6 +1136,13 @@ class VpnSettings {
         'perfTxKb': perfTxKb,
         'quicV2': quicV2,
         'ech': ech,
+        'handshakeVia': handshakeVia,
+        'goolNat64': goolNat64,
+        'opener': opener,
+        'masqueSni': masqueSni,
+        // Never the password: only the redacted descriptor (the full URL
+        // is in secure storage, hydrated at boot).
+        'torUpstreamProxy': redactedTorUpstream(torUpstreamProxy),
         'secondHop': secondHop.name,
         'standaloneMode': standaloneMode.name,
         'psiphonRegion': psiphonRegion,
@@ -1182,6 +1310,14 @@ class VpnSettings {
       perfTxKb: num('perfTxKb', 0),
       quicV2: json['quicV2'] != false,
       ech: json['ech'] == true,
+      handshakeVia: regionCode(json['handshakeVia']),
+      goolNat64: normalizeNat64(json['goolNat64']),
+      opener: normalizeOpener(json['opener']),
+      masqueSni: normalizeSniList(json['masqueSni']),
+      // Descriptor only; boot hydrates the credentialed URL from secure
+      // storage. A hand-edited credentialed value is redacted on save.
+      torUpstreamProxy:
+          redactedTorUpstream(json['torUpstreamProxy']?.toString() ?? ''),
       secondHop: secondHop,
       standaloneMode: standaloneMode,
       psiphonRegion: regionCode(json['psiphonRegion']),
@@ -1270,6 +1406,11 @@ class VpnSettings {
       perfTxKb: perfTxKb,
       quicV2: quicV2,
       ech: ech,
+      handshakeVia: handshakeVia,
+      goolNat64: goolNat64,
+      opener: opener,
+      masqueSni: List.of(masqueSni),
+      torUpstreamProxy: torUpstreamProxy,
       secondHop: secondHop,
       standaloneMode: standaloneMode,
       psiphonRegion: psiphonRegion,

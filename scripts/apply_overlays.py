@@ -107,7 +107,7 @@ def patch_android_gradle() -> None:
 
     # Patch min/target SDK. The release workflow sets VOIDRAU_MIN_SDK:
     # 24 for the legacy Android build (Aether 2.3.0, Android 7-9) and 29
-    # for the modern build (Aether 2.4.0, Android 10+). Anything else
+    # for the modern build (Aether 2.5.0, Android 10+). Anything else
     # falls back to 24 so an old device is never locked out by mistake.
     min_sdk = os.environ.get("VOIDRAU_MIN_SDK", "24").strip()
     if not min_sdk.isdigit():
