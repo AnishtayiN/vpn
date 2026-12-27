@@ -283,9 +283,10 @@ class CoreLaunch {
     // fall back to the default listener (the controller warns the user
     // via invalidBinds); LAN-share 0.0.0.0 is well-formed and preserved
     // (and UDP over it is fixed upstream, #161).
-    final bind = sanitizeBind(settings.lanShare && Platform.isWindows
-        ? '0.0.0.0:${settings.socksPort}'
-        : settings.socksBind);
+    final bind = sanitizeBind(
+        settings.lanShare && (windowsMode ?? Platform.isWindows)
+            ? '0.0.0.0:${settings.socksPort}'
+            : settings.socksBind);
     final env = <String, String>{
       'AETHER_PROTOCOL': proto.name,
       'AETHER_SCAN': settings.scan.name,
