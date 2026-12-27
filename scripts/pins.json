@@ -20,7 +20,7 @@
   "min_android_api": 24,
   "min_windows": "6.3",
   "min_windows_for_current_tun2socks": "10.0",
-  "ios_aether_revision": "6175b67df370ab856bcee07fe85b524031903956",
+  "ios_aether_revision": "88393a60b4976f334446ce59f125fa7426fa4ec7",
   "ios_hev_revision": "9a06bc6e7989da54e3d32ff701ef7a7ce4995d3a",
   "ios_rust": "1.98.0",
   "sha256": {

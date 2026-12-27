@@ -36,6 +36,10 @@ struct TunnelConfiguration {
             "AETHER_PERF_PROFILE", "AETHER_NETSTACK_TCP_RX", "AETHER_NETSTACK_TCP_TX",
             "AETHER_TCP_CONNECT_SECS", "AETHER_TCP_KEEPALIVE_SECS", "AETHER_HALF_CLOSE_SECS",
             "AETHER_QUIC_V2", "AETHER_ECH",
+            // Aether 2.5.0, no helper binary needed. HANDSHAKE_VIA
+            // (starts Psiphon) and UPSTREAM (Tor proxy) stay rejected
+            // like the other Psiphon/Tor keys.
+            "AETHER_NAT64", "AETHER_OPENER", "AETHER_MASQUE_SNI",
             "AETHER_EXIT_LOC", "AETHER_EXIT_LOC_SECS",
             "AETHER_ROUTE_DIRECT", "AETHER_ROUTE_BLOCK",
             "AETHER_HTTP_PROXY"
