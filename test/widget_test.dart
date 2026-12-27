@@ -61,7 +61,6 @@ void main() {
     testWidgets('tap activates and semantics carry label + hint',
         (tester) async {
       final semantics = tester.ensureSemantics();
-      addTearDown(semantics.dispose);
       var taps = 0;
       await pumpPage(
         tester,
@@ -82,6 +81,7 @@ void main() {
       await tester.tap(find.byType(OrbButton));
       await tester.pump();
       expect(taps, 1);
+      semantics.dispose();
     });
 
     testWidgets('Enter and Space activate while keyboard-focused',
