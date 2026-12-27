@@ -11,8 +11,8 @@ void main() {
 
   test('personal referral payloads are kept intact in deep links', () {
     expect(
-      AppInfo.botStartUrl('ref_6508600903'),
-      'https://t.me/VoidRauBot?start=ref_6508600903',
+      AppInfo.botStartUrl('ref_123456789'),
+      'https://t.me/VoidRauBot?start=ref_123456789',
     );
   });
 }

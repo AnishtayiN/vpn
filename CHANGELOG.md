@@ -1,5 +1,11 @@
 # CHANGELOG — VoidrauVPN
 
+## Unreleased
+
+- Security hardening of the license backend and client, reliability and
+  crash fixes, UI/accessibility and architecture work (audit-fix phases
+  1–9). Final notes ship with the next release.
+
 ## v1.5.3: نشست‌ها و پلن‌های چندکاربره
 
 - `LicenseService`: شناسهٔ پایدار دستگاه (`device.id` در secure storage،
@@ -23,9 +29,9 @@
 - تست‌ها: `test/sessions_test.dart` (شکل deviceId، تجزیهٔ نشست‌ها، خطای
   session-limit، مسیرهای check/revoke با HTTP ساختگی).
 
-## Unreleased — v1.5.2: Psiphon/Tor actually work + connection-mode UX
+## v1.5.2: Psiphon/Tor actually work + connection-mode UX
 
-Root cause (see `../bpb-audit/psiphon-tor-diagnosis-fa.md` in the audit notes):
+Root cause:
 the app never shipped Aether's `pt/` helper binaries, so Psiphon died at
 startup ("psiphon needs the psiphon-tunnel-core console client") and Tor
 could only use plain bridges. Verified against the real 2.4.0 binary
@@ -61,7 +67,6 @@ was correct and PR #5 broke nothing.
   second-hop picker is disabled with a note while a standalone mode is set;
   the protocol section notes the automatic MASQUE switch for reverse hops;
   the stale "unverified on 2.4.0" warning is replaced by a slow-start note.
-  Full review in `../bpb-audit/ux-audit-fa.md`.
 - Tests: 190/190 (was 181; +4 core-env, +5 core-errors). `flutter analyze`
   clean. `flutter build apk` not attempted locally (Gradle daemon blocked);
   Kotlin compiles on CI and the release runner is the proof.

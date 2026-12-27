@@ -1,4 +1,4 @@
-# VoidrauVPN — لایسنس و ربات تلگرام (Cloudflare Worker v2.2.0)
+# VoidrauVPN — لایسنس و ربات تلگرام (Cloudflare Worker)
 
 ## چی هست
 - **Worker تک‌فایلی بهینه‌شده** (`license-worker.js`): هم ربات تلگرام حرفه‌ای و هم API لایسنس برای اپلیکیشن اندروید، ویندوز و iOS.
@@ -55,7 +55,7 @@ wrangler deploy
 ```
 
 ## راه‌اندازی هوک تلگرام
-کافیست یک‌بار آدرس ورکر را در مرورگر باز کنید (مثلاً `https://voidrau.massagetoanishtayin.workers.dev/setup`) تا وب‌هوک به همراه توکن امنیتی ضدجعل `secret_token` به صورت خودکار با تلگرام هماهنگ شود. در همین مرحله دستورات منوی تلگرام (`/start`، `/help`، `/id`) هم با `setMyCommands` ثبت می‌شوند.
+کافیست یک‌بار آدرس ورکر را در مرورگر باز کنید (مثلاً `https://<your-worker>.workers.dev/setup`) تا وب‌هوک به همراه توکن امنیتی ضدجعل `secret_token` به صورت خودکار با تلگرام هماهنگ شود. در همین مرحله دستورات منوی تلگرام (`/start`، `/help`، `/id`) هم با `setMyCommands` ثبت می‌شوند.
 
 ## یادآوری انقضا با کرون (اختیاری، ولی توصیه‌شده)
 یادآوری انقضا بدون کرون هم کار می‌کند (در هر `/start` و نمایش وضعیت بررسی می‌شود)، اما برای ارسال سر وقت حتی برای کاربرانی که ربات را باز نمی‌کنند، کرون روزانه را فعال کنید — مثلاً هر روز ساعت ۵ صبح UTC:
@@ -125,3 +125,14 @@ wrangler deploy
 - Per-isolate rate limits on license/status/sessions/trial; `deviceId=legacy` rejected; session metadata only for member devices.
 - Gift/receipt-approval claims, corrupt-record quarantine, exact admin command matching, honest backup export.
 - Deferred: Durable Objects / Queue (architectural, needs staging migration), referral credit-on-activation.
+
+
+## چرخش سکرت‌ها (Secret rotation)
+
+اگر توکنی جایی لو رفت یا نگهدارنده عوض شد: `BOT_TOKEN` را از BotFather با
+`/revoke` باطل و دوباره با `wrangler secret put BOT_TOKEN` ست کنید؛
+`WEBHOOK_SECRET` را عوض کنید و وب‌هوک را دوباره با همان مقدار ثبت کنید؛
+توکن API کلودفلر را هم از داشبورد revoke کنید. فایل واقعی
+`wrangler.toml` (با شناسهٔ واقعی KV) در گیت نیست؛ فقط
+`wrangler.toml.example` با placeholder کامیت می‌شود. راهنمای کامل دیپلوی:
+`docs/worker-deployment.md`.

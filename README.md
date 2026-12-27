@@ -1,6 +1,6 @@
 # VoidrauVPN
 
-Free, open-source **Flutter** VPN client for **Android 7+** and **Windows 8.1–11**, with an **iOS 16+ native packet-tunnel implementation and TestFlight build workflow**. iOS requires Apple signing and real-device validation; see the [iOS guide](IOS-TESTFLIGHT.md).
+Open-source **Flutter** VPN client (licence-based, with a free trial via the Telegram bot) for **Android 7+** and **Windows 8.1–11**, with an **iOS 16+ native packet-tunnel implementation and TestFlight build workflow**. iOS requires Apple signing and real-device validation; see the [iOS guide](IOS-TESTFLIGHT.md).
 
 Telegram channel (releases, install files, notes and support): **[t.me/Voidrau](https://t.me/Voidrau)**
 
@@ -8,10 +8,9 @@ Telegram channel (releases, install files, notes and support): **[t.me/Voidrau](
 
 ---
 
-## What's New — Xray engine, Phase 1b (unreleased scaffold, Android only)
+## What's New — Xray engine
 
-- **Second engine beside Aether:** Xray-core for Worker/VLESS (your own Cloudflare Worker, deployed from the in-app setup wizard with your own API token), WARP (account registered on the device) and Serverless (direct + TLS fragment + UDP noise — no MITM, no CA install), plus chain proxies from links you enter yourself. Aether stays the default; Windows and iOS are unaffected.
-- **Status:** scaffold + first slice only. The native `xray.aar` has not been built yet and no on-phone Xray connection has been tested — see `docs/xray-release-notes.md` and `CHANGELOG.md`.
+- **Second engine beside Aether:** Xray-core for Worker/VLESS (your own Cloudflare Worker, deployed from the in-app setup wizard with your own API token), WARP (account registered on the device) and Serverless (direct + TLS fragment + UDP noise — no MITM, no CA install), plus chain proxies from links you enter yourself. Aether stays the default. The Android `xray.aar` is built by CI (`xray-android.yml` / the release workflow) and XrayEngine also runs on Windows; see `docs/xray-release-notes.md` and `CHANGELOG.md`.
 
 ## What's New in v1.4.0 (تغییرات نسخه ۱.۴.۰)
 
@@ -52,10 +51,10 @@ Telegram channel (releases, install files, notes and support): **[t.me/Voidrau](
 | Device VPN | `VpnService` + userspace TUN bridge | WinTUN adapter + one of three staged bridges |
 | Proxy | SOCKS5 `127.0.0.1:1819` (configurable) | SOCKS5 `127.0.0.1:1819` (configurable) + system-proxy automation |
 | Protocols | Smart Connect: MASQUE HTTP/3 → MASQUE HTTP/2 → WireGuard → gool → MASQUE×2 | same |
-| Extras | Quick Settings tile, home-screen widget, LAN sharing, split tunneling (per app + per destination), speed page with a live meter and a throughput test, second hop (Psiphon/Tor), MTU/timeouts/watchdog, battery-optimization helper | Bypass-LAN routes, system-proxy save/restore, split tunneling (per destination), speed page, second hop, timeouts, watchdog, one-tap “run as Administrator” |
+| Extras | Quick Settings tile, home-screen widget, LAN sharing, split tunneling (per app + per destination), speed page with a live meter and session peak throughput, second hop (Psiphon/Tor), MTU/timeouts/watchdog, battery-optimization helper | Bypass-LAN routes, system-proxy save/restore, split tunneling (per destination), speed page, second hop, timeouts, watchdog, one-tap “run as Administrator” |
 | Language | Persian & English (RTL aware) | Persian & English |
 | Exit info | Country flag + exit IP card after connecting | Country flag + exit IP card after connecting |
-| Exit country | Choose it: any IP but Iran, or a preferred country (Germany by default) | same |
+| Exit country | Choose it: any IP but Iran, or a preferred country (off by default) | same |
 | Minimum OS | Android 7.0 (API 24) with the `-Legacy` APK; Android 10+ (API 29) with the plain APK | Windows 8.1 (6.3), x64 |
 
 ### Exit country: pick where you land
@@ -64,7 +63,7 @@ The tunnel core chooses its own gateway, so the exit country cannot be
 requested as a launch parameter. The client enforces it instead:
 
 - **Configurations → Exit IP country** offers *Any country*, *Any IP but Iran*
-  (the default) and *Preferred country* (Germany first, then any country except
+  (the default) and *Preferred country* (your chosen country first, then any country except
   Iran; both lists are editable with flag chips).
 - **The rule is handed to the core first** (`AETHER_EXIT_LOC`, on by default).
   Core 2.1.0 checks it *inside the tunnel* before the SOCKS5 listener opens and
@@ -320,7 +319,7 @@ If no bridge can create the adapter, the app reports each bridge's exit status a
 
 ## فارسی
 
-**VoidrauVPN** یک کلاینت وی‌پی‌ان رایگان و متن‌باز با فلاتر برای **اندروید ۷ به بالا** و **ویندوز ۸.۱ تا ۱۱** است؛ با حالت VPN سراسری یا پروکسی SOCKS5 محلی.
+**VoidrauVPN** یک کلاینت وی‌پی‌ان متن‌باز و لایسنسی (با تست رایگان از ربات تلگرام) با فلاتر برای **اندروید ۷ به بالا** و **ویندوز ۸.۱ تا ۱۱** است؛ با حالت VPN سراسری یا پروکسی SOCKS5 محلی.
 
 کانال تلگرام (فایل نصبی، توضیحات نسخه‌ها و پشتیبانی): **[t.me/Voidrau](https://t.me/Voidrau)**
 

@@ -43,3 +43,6 @@ native/ios-core/target/
 
 
 xray/.bin/
+
+# Real KV namespace id lives here; only the .example is committed.
+cloudflare/wrangler.toml
